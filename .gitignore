@@ -1,0 +1,6 @@
+/dist/
+/reports/
+/node_modules/
+.env
+.env.*
+!.env.example

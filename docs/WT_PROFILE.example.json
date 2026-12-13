@@ -1,0 +1,47 @@
+{
+  "//_comment": [
+    "Light Harness 1.0 — ПРИМЕР необязательного профиля Windows Terminal (U14).",
+    "Это не конфиг пользователя: файлы WT харнесс не читает и не изменяет.",
+    "Создайте профиль Light Harness в настройках Windows Terminal, затем откройте settings.json.",
+    "Перенесите свойства объекта profile в запись этого профиля в profiles.list, сохранив её guid и commandline.",
+    "Добавьте объект scheme в массив schemes. Шрифт установите отдельно и выберите профиль Light Harness при запуске.",
+    "",
+    "Режим /set icons auto использует стандартные символы в текущем терминале.",
+    "Конфигурация пользователя без явного согласия не меняется (требование U14)."
+  ],
+  "profile": {
+    "name": "Light Harness",
+    "font": {
+      "size": 12,
+      "weight": "normal"
+    },
+    "colorScheme": "Light Harness Dark",
+    "useTabTitle": false,
+    "tabTitle": "light-harness",
+    "padding": "8,8,8,8",
+    "cursorShape": "filledBox",
+    "cursorColor": "#E0E0E0",
+    "experimental.scrollbar": "auto"
+  },
+  "scheme": {
+    "name": "Light Harness Dark",
+    "background": "#000000",
+    "foreground": "#E0E0E0",
+    "cursorColor": "#E0E0E0",
+    "selectionBackground": "#2A2A2A",
+    "black": "#000000",
+    "blue": "#409CFF",
+    "brightBlue": "#6FB4FF",
+    "brightBlack": "#909090",
+    "cyan": "#409CFF",
+    "green": "#46D97B",
+    "purple": "#BF8AFF",
+    "red": "#FF6262",
+    "white": "#E0E0E0",
+    "yellow": "#FFAD42",
+    "brightGreen": "#46D97B",
+    "brightPurple": "#BF8AFF",
+    "brightRed": "#FF6262",
+    "brightYellow": "#FFAD42"
+  }
+}
