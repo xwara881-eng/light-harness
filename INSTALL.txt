@@ -1,0 +1,21 @@
+LIGHT HARNESS LEGACY 1.0.4
+==========================
+
+Requirements: Node.js >= 23.6 and npm. Runtime dependencies: none.
+
+Windows PowerShell:
+  .\scripts\install.ps1
+  light-harness-legacy
+
+Linux/macOS:
+  chmod +x scripts/install.sh
+  ./scripts/install.sh
+  light-harness-legacy
+
+Uninstall: scripts/uninstall.ps1 / scripts/uninstall.sh
+Configuration: ~/.harness/config.json
+Non-interactive question: scripts/run.ps1 "question" / scripts/run.sh "question"
+
+The application ZIP does not include unit tests. Download the separate
+*-source.zip for tests and release tooling. See README.md for configuration,
+commands, security boundaries, and additional examples.

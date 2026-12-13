@@ -1,0 +1,10 @@
+/dist/
+/live-report.json
+/LIGHT_HARNESS_ROADMAP_UPDATED.md
+node_modules/
+.env*
+*.log
+*.tsbuildinfo
+__pycache__/
+.DS_Store
+Thumbs.db

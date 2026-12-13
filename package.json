@@ -1,0 +1,25 @@
+{
+  "name": "light-harness-legacy",
+  "version": "1.0.4",
+  "license": "MIT",
+  "private": true,
+  "description": "Light Harness Legacy — замороженная стабильная редакция: локальный агент-харнесс (толерантные tool-calls, стриминг, CLI/TUI). Zero deps, Node >= 23.6. Команда light-harness-legacy (алиас harness для совместимости).",
+  "type": "module",
+  "bin": {
+    "light-harness-legacy": "src/cli.ts",
+    "harness": "src/cli.ts"
+  },
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "start": "node src/cli.ts",
+    "test": "node --test",
+    "demo": "node scripts/demo-broken.ts",
+    "test:live": "node scripts/live.ts",
+    "visual": "node scripts/visual-debug.mjs",
+    "poke": "node scripts/poke-all.mjs --mock",
+    "smoke": "node scripts/smoke.mjs",
+    "release": "python scripts/release.py"
+  }
+}
