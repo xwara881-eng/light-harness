@@ -4,7 +4,8 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { PassThrough } from "node:stream";
@@ -69,7 +70,8 @@ test("confirm: safePath — «..notes» внутри проекта, выход 
   const tmp = mkdtempSync(join(tmpdir(), "harness-confirm-"));
   try {
     const ctx = { cwd: tmp, signal: undefined };
-    const root = realpathSync(tmp);
+    // On Windows, synchronous and asynchronous realpath can resolve junctions differently.
+    const root = await realpath(tmp);
     const inside = await safePath(ctx, "..notes.md");
     assert.equal(relative(root, inside), "..notes.md");
     const nested = await safePath(ctx, join("a", "..notes.md"));
