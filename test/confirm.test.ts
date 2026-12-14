@@ -4,9 +4,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { PassThrough } from "node:stream";
 import readline from "node:readline";
 import { parseConfirmAnswer } from "../src/confirm.ts";
@@ -69,10 +69,11 @@ test("confirm: safePath — «..notes» внутри проекта, выход 
   const tmp = mkdtempSync(join(tmpdir(), "harness-confirm-"));
   try {
     const ctx = { cwd: tmp, signal: undefined };
+    const root = realpathSync(tmp);
     const inside = await safePath(ctx, "..notes.md");
-    assert.equal(inside.startsWith(tmp), true);
+    assert.equal(relative(root, inside), "..notes.md");
     const nested = await safePath(ctx, join("a", "..notes.md"));
-    assert.equal(nested.startsWith(tmp), true);
+    assert.equal(relative(root, nested), join("a", "..notes.md"));
     await assert.rejects(safePath(ctx, "../outside.md"), /вне рабочей области/);
     await assert.rejects(
       safePath(ctx, "a/../../outside.md"),
