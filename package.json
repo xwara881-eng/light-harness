@@ -1,6 +1,6 @@
 {
   "name": "light-harness",
-  "version": "1.0.0-rc.4",
+  "version": "1.0.0-rc.5",
   "description": "Light Harness 1.0 RC: локальный coding harness, CLI/TUI, Node >= 23.6, без внешних зависимостей.",
   "type": "module",
   "bin": {

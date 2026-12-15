@@ -1,8 +1,4 @@
-// Регрессии подтверждения (L28–L33) и автоматического выполнения инструментов
-// (решение владельца, 12.12.2026: подтверждения отключены — рабочая папка
-// доверенная). Гейт createConfirmGate сохранён как экспортируемая опция CLI;
-// TUI-часть проверяет отсутствие вопросов и реальные побочные эффекты на
-// диске в изолированном временном workspace, границы путей.
+// Регрессии подтверждения (L28–L33) и автоматического выполнения инструментов.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -91,23 +87,28 @@ test("автовыполнение: run_shell выполняется без во
   const stdout = new PassThrough();
   const chunks: string[] = [];
   stdout.on("data", (d) => chunks.push(d.toString()));
-  const done = startTui({
+  const { promise: exited, resolve: onExit } = Promise.withResolvers<void>();
+  await startTui({
     stdin,
     stdout,
-    env: { HARNESS_PROVIDER: "mock", HARNESS_MODE: "high", HARNESS_MOCK_SCRIPT: script, HARNESS_CONFIG: join(tmp, "cfg.json") },
-    onExit: () => {},
+    env: { HARNESS_PROVIDER: "mock", HARNESS_MODE: "high", HARNESS_CONFIRM: "auto", HARNESS_MOCK_SCRIPT: script, HARNESS_CONFIG: join(tmp, "cfg.json"), HARNESS_SAVE_SESSIONS: "0" },
+    onExit: () => onExit(),
   });
   const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  await tick(100);
-  stdin.write("запрос\r");
-  // Команда выполняется сразу — без «выполнить?».
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline && !existsSync(join(tmp, "e.txt"))) await tick(50);
-  assert.equal(existsSync(join(tmp, "e.txt")), true, "инструмент выполнен автоматически");
-  assert.equal(chunks.join("").includes("выполнить?"), false, "вопрос подтверждения не задавался");
-  void done;
-  process.chdir(prevCwd);
-  rmSync(tmp, { recursive: true, force: true });
+  try {
+    stdin.write("запрос\r");
+    const deadline = Date.now() + 15000;
+    // The file can appear before the shell closes its handles on Windows.
+    while (Date.now() < deadline && !chunks.join("").includes("продолжаем")) await tick(50);
+    assert.match(chunks.join(""), /продолжаем/);
+    assert.equal(existsSync(join(tmp, "e.txt")), true, "инструмент выполнен автоматически");
+    assert.equal(chunks.join("").includes("выполнить?"), false, "вопрос подтверждения не задавался");
+  } finally {
+    stdin.write("/exit\r");
+    await exited;
+    process.chdir(prevCwd);
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("автовыполнение: два последовательных run_shell в одном ходу — оба без вопросов", async () => {
@@ -127,7 +128,7 @@ test("автовыполнение: два последовательных run_
   const done = startTui({
     stdin,
     stdout,
-    env: { HARNESS_PROVIDER: "mock", HARNESS_MODE: "high", HARNESS_MOCK_SCRIPT: script, HARNESS_CONFIG: join(tmp, "cfg.json") },
+    env: { HARNESS_PROVIDER: "mock", HARNESS_MODE: "high", HARNESS_CONFIRM: "auto", HARNESS_MOCK_SCRIPT: script, HARNESS_CONFIG: join(tmp, "cfg.json") },
     onExit: () => {},
   });
   const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));

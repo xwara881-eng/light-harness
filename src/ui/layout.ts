@@ -21,7 +21,7 @@ export interface InputSeg {
   colStart: number; // UTF-16, как в EditorState
 }
 
-export function layoutInputLines(lines: string[], avail: number): InputSeg[] {
+export function layoutInputLines(lines: string[], avail: number, images?: Map<number, number>[]): InputSeg[] {
   const segs: InputSeg[] = [];
   const width = Math.max(4, avail);
   for (let line = 0; line < lines.length; line++) {
@@ -31,7 +31,9 @@ export function layoutInputLines(lines: string[], avail: number): InputSeg[] {
       let i = 0, w = 0;
       for (const ch of glyphs(text)) {
         const cw = ch === "\t" ? 4 - w % 4 : charWidth(ch);
-        if (w + cw > width) {
+        // Keep an inline image label together even if the draft wraps after a resize.
+        const required = images?.[line]?.get(i) ?? cw;
+        if (w && w + required > width) {
           segs.push({ text: text.slice(colStart, i), line, row: segs.length, colStart });
           w = 0;
           colStart = i;

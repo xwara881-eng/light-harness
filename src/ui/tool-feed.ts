@@ -35,7 +35,9 @@ function describe(name: string, raw: string): Pick<Call, "target" | "args" | "co
   const args = sanitizeExternal(raw);
   try {
     const data = JSON.parse(raw);
-    const value = data.command ?? data.url ?? data.query ?? data.pattern ?? data.path;
+    const catalog = name === "web_search" && data.source === "models"
+      ? `Hugging Face${typeof data.max_parameters_b === "number" ? ` ≤${data.max_parameters_b}B` : ""}` : undefined;
+    const value = data.command ?? data.url ?? (catalog && data.query ? `${catalog} · ${data.query}` : data.query ?? catalog) ?? data.pattern ?? data.path;
     const target = typeof value === "string" ? sanitizeExternal(value).replace(/[\n\t]+/g, " ") : "";
     const counts = name === "edit_file" && typeof data.old_text === "string" && typeof data.new_text === "string"
       ? editCounts(data.old_text, data.new_text) : undefined;

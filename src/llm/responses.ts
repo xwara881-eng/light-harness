@@ -20,6 +20,7 @@ import type {
   ToolSpec,
 } from "../types.ts";
 import { parseSSE } from "./sse.ts";
+import { AccessDeniedError, providerHttpError } from "./protocol.ts";
 import { responsesUrl } from "./urls.ts";
 
 export interface ResponsesOptions {
@@ -61,7 +62,10 @@ export function createResponsesProvider(opts: ResponsesOptions): Provider {
       const { input, instructions } = toResponsesInput(messages);
       const body: Record<string, unknown> = { model: opts.model, input };
       if (instructions) body["instructions"] = instructions;
-      if (tools.length) body["tools"] = tools.map(toResponsesTool);
+      if (tools.length) {
+        body["tools"] = tools.map(toResponsesTool);
+        if (opts2.toolChoice) body["tool_choice"] = opts2.toolChoice;
+      }
       // Пункт 5: reasoning.effort, store, лимит выходных токенов — по явному запросу.
       if (opts.reasoningEffort) body["reasoning"] = { effort: opts.reasoningEffort };
       if (opts.store !== undefined) body["store"] = opts.store;
@@ -77,6 +81,7 @@ export function createResponsesProvider(opts: ResponsesOptions): Provider {
             signal: opts2.signal,
           });
         } catch (err) {
+          opts2.signal?.throwIfAborted();
           if (isAbortError(err)) throw err;
           throw new Error(`сервер недоступен (${url}): ${errMessage(err)}`);
         }
@@ -102,12 +107,11 @@ export function createResponsesProvider(opts: ResponsesOptions): Provider {
           return await streamResponses(resp.body, wrapped);
         }
         if (resp.ok) return await parseResponsesJson(resp, url, opts2);
-        const text = await safeText(resp);
-        throw new Error(`HTTP ${resp.status} ${resp.statusText} от ${url}: ${text.slice(0, 300)}`);
+        throw await providerHttpError(resp, url);
       } catch (err) {
         // Ошибку API внутри потока (apiError) не ретраим не-стримом: сервер уже
         // ответил по существу, повтор только удвоит запрос.
-        if (isAbortError(err) || streamedChars > 0 || (err as { apiError?: boolean }).apiError) throw err;
+        if (isAbortError(err) || streamedChars > 0 || err instanceof AccessDeniedError || (err as { apiError?: boolean }).apiError) throw err;
         const resp2 = await post(false);
         return await parseResponsesJson(resp2, url, opts2);
       }
@@ -160,7 +164,12 @@ function toResponsesInput(messages: ChatMessage[]): {
       }
       continue;
     }
-    input.push({ role: m.role, content: m.content });
+    if (m.role === "user" && m.images?.length) {
+      input.push({ role: "user", content: [
+        { type: "input_text", text: m.content ?? "" },
+        ...m.images.map(({ dataUrl }) => ({ type: "input_image", image_url: dataUrl, detail: "auto" })),
+      ] });
+    } else input.push({ role: m.role, content: m.content });
   }
   return { input, instructions: instructionsParts.length ? instructionsParts.join("\n\n") : undefined };
 }
@@ -213,10 +222,7 @@ async function parseResponsesJson(
   url: string,
   opts2: ChatOptions,
 ): Promise<ProviderResponse> {
-  if (!resp.ok) {
-    const text = await safeText(resp);
-    throw new Error(`HTTP ${resp.status} ${resp.statusText} от ${url}: ${text.slice(0, 300)}`);
-  }
+  if (!resp.ok) throw await providerHttpError(resp, url);
   let json: {
     output?: ResponsesOutputItem[];
     usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
@@ -290,6 +296,7 @@ function argAcc(
  */
 async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOptions): Promise<ProviderResponse> {
   let content = "";
+  let doneText = "";
   let usage: TokenUsage | undefined;
   let finishReason: string | undefined;
   let finalOutput: ResponsesOutputItem[] | undefined;
@@ -310,6 +317,7 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     let ev: {
       type?: string;
       delta?: string;
+      text?: string;
       item?: { type?: string; call_id?: string; id?: string; name?: string };
       item_id?: string;
       output_index?: number;
@@ -332,6 +340,8 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
       content += ev.delta;
       opts2.onText?.(ev.delta);
+    } else if (ev.type === "response.output_text.done" && typeof ev.text === "string") {
+      doneText += ev.text;
     } else if (ev.type === "response.output_item.added" && ev.item?.type === "function_call") {
       // Tool call initialization (spec item 3): call_id/id and name.
       argAcc(argCalls, argByKey, [`idx_${ev.output_index ?? argCalls.length}`, ev.item.id, ev.item.call_id], {
@@ -370,7 +380,12 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     return { content: content || null, tool_calls: [], finishReason: finishReason ?? "length", usage };
   }
 
-  const { toolCalls, reasoning } = collectOutput(finalOutput);
+  const { content: finalText, toolCalls, reasoning } = collectOutput(finalOutput);
+  const completeText = finalText || doneText;
+  if (completeText.length > content.length && completeText.startsWith(content)) {
+    opts2.onText?.(completeText.slice(content.length));
+    content = completeText;
+  }
   // completed без output (некоторые серверы его не дублируют) — берём полностью
   // принятые tool-calls из потока; оборванные (без done) не выполняем.
   if (!toolCalls.length) {
@@ -387,12 +402,4 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     usage,
     reasoning: reasoning || undefined,
   };
-}
-
-async function safeText(resp: Response): Promise<string> {
-  try {
-    return await resp.text();
-  } catch {
-    return "";
-  }
 }

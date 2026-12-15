@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -69,6 +69,113 @@ test("tui smoke: баннер, запрос, /help, /exit", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("tui: передаёт вложения из команды и перетаскивания, /reset очищает и историю, и очередь", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "harness-vision-"));
+  const { stdin, stdout, chunks } = fakeTty();
+  const file = path.join(dir, "мой экран.png");
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+  writeFileSync(file, Buffer.from(png, "base64"));
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    requests.push(String(init.body));
+    return Response.json({ choices: [{ message: { content: `вижу ${requests.length}` }, finish_reason: "stop" }] });
+  });
+  t.after(() => {
+    stdin.end();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await startTui({ stdin, stdout, env: {
+    HARNESS_PROVIDER: "openai", HARNESS_BASE_URL: "https://example.org/v1", HARNESS_MODEL: "vision",
+    HARNESS_CONFIG: path.join(dir, "config.json"), HARNESS_STREAM: "0", HARNESS_SAVE_SESSIONS: "0",
+  }, onExit() {} });
+  stdin.write(`"${file}"\r`);
+  assert.ok(await waitForText(chunks, "[Image 1]"));
+  assert.equal(requests.length, 0);
+  stdin.write(`/image "${file}" Сравни\r`);
+  assert.ok(await waitForText(chunks, "вижу 1"));
+  const content = JSON.parse(requests[0]!).messages.at(-1).content;
+  assert.equal(content[0].text, "Сравни");
+  assert.deepEqual(content.slice(1).map((part) => part.image_url.url), Array(2).fill(`data:image/png;base64,${png}`));
+  stdin.write(`/image "${file}"\r/reset\rещё вопрос\r`);
+  assert.ok(await waitForText(chunks, "вижу 2"));
+  assert.doesNotMatch(requests[1]!, /image_url|Сравни/);
+  assert.ok(!chunks.join("").includes(png));
+  stdin.write("/exit\r");
+});
+
+test("tui: Alt+V сохраняет черновик и не отправляет его до завершения вставки", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "harness-paste-"));
+  const { stdin, stdout, chunks } = fakeTty();
+  const clipboard = Promise.withResolvers<import("../src/types.ts").ImageAttachment>();
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    requests.push(String(init.body));
+    return Response.json({ choices: [{ message: { content: "готово" }, finish_reason: "stop" }] });
+  });
+  t.after(() => {
+    stdin.end();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await startTui({ stdin, stdout, readClipboardImage: () => clipboard.promise, env: {
+    HARNESS_PROVIDER: "openai", HARNESS_BASE_URL: "https://example.org/v1", HARNESS_MODEL: "vision",
+    HARNESS_CONFIG: path.join(dir, "config.json"), HARNESS_STREAM: "0", HARNESS_SAVE_SESSIONS: "0",
+  }, onExit() {} });
+  stdin.write("Опиши\x1bv\r");
+  assert.ok(await waitForText(chunks, "Вставка ещё идёт"));
+  assert.equal(requests.length, 0);
+  clipboard.resolve({ name: "capture.png", dataUrl: "data:image/png;base64,AA==", bytes: 1 });
+  assert.ok(await waitForText(chunks, "Опиши [Image 1]"));
+  assert.doesNotMatch(chunks.join(""), /capture\.png|Скриншот прикреплён/);
+  stdin.write("\r");
+  assert.ok(await waitForText(chunks, "готово"));
+  const content = JSON.parse(requests[0]!).messages.at(-1).content;
+  assert.equal(content[0].text, "Опиши");
+  assert.equal(content[1].image_url.url, "data:image/png;base64,AA==");
+  stdin.write("/exit\r");
+});
+
+test("tui: Ctrl+V, перетаскивание и Alt+I добавляют файлы к вопросу в порядке меток", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "harness-multiple-"));
+  const { stdin, stdout, chunks } = fakeTty();
+  const files = [1, 2, 3, 4, 5].map((i) => path.join(dir, `кадр ${i}.gif`));
+  const urls = files.map((file, index) => {
+    const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+    gif[13] = index;
+    writeFileSync(file, gif);
+    return `data:image/gif;base64,${gif.toString("base64")}`;
+  });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    requests.push(String(init.body));
+    return Response.json({ choices: [{ message: { content: "успех" }, finish_reason: "stop" }] });
+  });
+  t.after(() => {
+    stdin.end();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await startTui({ stdin, stdout, readClipboardImage: async (allowText) => {
+    assert.ok(allowText);
+    return files.slice(0, 2);
+  }, pickImageFiles: async () => files.slice(3), env: {
+    HARNESS_PROVIDER: "openai", HARNESS_BASE_URL: "https://example.org/v1", HARNESS_MODEL: "vision",
+    HARNESS_CONFIG: path.join(dir, "config.json"), HARNESS_STREAM: "0", HARNESS_SAVE_SESSIONS: "0",
+  }, onExit() {} });
+  stdin.write("Сравни\x16");
+  assert.ok(await waitForText(chunks, "[Image 2]"));
+  stdin.write(`\x1b[200~"${files[2]}"\x1b[201~\x1bi`);
+  assert.ok(await waitForText(chunks, "Выбрать файлы…"));
+  stdin.write("\r");
+  assert.ok(await waitForText(chunks, "[Image 5]"));
+  assert.equal(requests.length, 0);
+  assert.ok(!chunks.join("").includes(dir));
+  stdin.write("\r");
+  assert.ok(await waitForText(chunks, "успех"));
+  const content = JSON.parse(requests[0]!).messages.at(-1).content;
+  assert.equal(content[0].text, "Сравни");
+  assert.deepEqual(content.slice(1).map((part) => part.image_url.url), urls);
+  stdin.write("/exit\r");
 });
 
 test("tui: окно контекста LM Studio появляется после загрузки модели первым запросом", async (t) => {
@@ -223,7 +330,10 @@ test("tui: apiKey из /set не попадает в историю ввода (
     const listPart = out.slice(out.lastIndexOf("/history") + "/history".length);
     assert.ok(!listPart.includes("s3cr3t-value"), "ключ не светится в списке истории");
     assert.ok(listPart.includes("обычный запрос"), "запрос в истории есть");
-    stdin.write("/exit\r");
+    stdin.write("обычный\r");
+    await tick(80);
+    assert.match(chunks.join("").slice(out.length), /обычный запрос/, "выбор возвращает запрос в поле ввода");
+    stdin.write("\x15/exit\r");
     await done;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -273,7 +383,7 @@ test("L33: ввод во время генерации отклоняется, �
   }
 });
 
-test("L33: run_shell выполняется без подтверждения; EOF после хода освобождает один раз", async () => {
+test("L33: Normal не вызывает подтверждение недоступного shell, EOF после хода освобождает один раз", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "harness-tui6-"));
   try {
     const env: Record<string, string | undefined> = {
@@ -294,8 +404,7 @@ test("L33: run_shell выполняется без подтверждения; E
     stdin.write("выполни команду\r");
     await tick(150);
     const mid = chunks.join("");
-    // Подтверждение отключено (решение владельца, 12.12.2026): вопроса нет,
-    // инструмент выполняется сразу.
+    // В Normal инструмент run_shell недоступен.
     assert.ok(!mid.includes("выполнить?"), "гейт подтверждения не задаётся");
     assert.ok(mid.includes("готово"), "ход дошёл до финального ответа");
     stdin.write("\x04"); // Ctrl+D — EOF в простое

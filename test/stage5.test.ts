@@ -361,6 +361,8 @@ test("N03: файловые инструменты используют акту
     let out = plain(chunks);
     assert.ok(!out.includes("СЕКРЕТ-Б"), "результат по умолчанию свёрнут");
     stdin.write("/tools\r");
+    assert.ok(await waitForText(chunks, "Результаты инструментов"));
+    stdin.write("read_file" + ENTER);
     await tick(100);
     out = plain(chunks);
     assert.ok(out.includes("СЕКРЕТ-Б"), "read_file из нового корня workspace");
@@ -369,7 +371,7 @@ test("N03: файловые инструменты используют акту
     await tick(150);
     stdin.write("читай снова\r");
     await tick(400);
-    stdin.write("/tools\r");
+    stdin.write("/tools last\r");
     await tick(100);
     out = plain(chunks);
     assert.ok(out.includes("ENOENT"), "старый корень: файла нет");
@@ -852,22 +854,23 @@ test("N09: меню настроек — reasoning, валидация конт�
     await tick(150);
     let out = plain(chunks);
     assert.ok(out.includes("Settings"), "меню настроек открыто");
-    // Reasoning — переключение.
+    // Настройка Reasoning открывает отдельное меню.
     stdin.write("Reasoning");
     await tick(100);
     stdin.write(ENTER);
-    await tick(200);
+    assert.ok(await waitForText(chunks, "Отображение reasoning"));
+    stdin.write(DOWN + ENTER);
+    assert.ok(await waitForText(chunks, "(reasoning раскрывается)"));
     out = plain(chunks);
-    assert.ok(out.includes("(reasoning раскрывается)"), "reasoning переключён");
     // Контекст: невалидное → повтор; валидное → применено.
     stdin.write("/settings\r");
     await tick(150);
     stdin.write("Контекст");
     await tick(100);
     stdin.write(ENTER);
-    await tick(150);
-    out = plain(chunks);
-    assert.ok(out.includes("контекст в токенах"), "запрос контекста");
+    assert.ok(await waitForText(chunks, "Контекст в токенах"), "меню контекста");
+    stdin.write(DOWN + ENTER);
+    assert.ok(await waitForText(chunks, "Контекст в токенах (Esc"), "запрос контекста");
     stdin.write("abc\r");
     await tick(350);
     out = plain(chunks);
@@ -907,15 +910,99 @@ test("N09: меню настроек — reasoning, валидация конт�
     stdin.write(ENTER);
     await tick(160);
     assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mode, "high");
-    stdin.write("\t");
+    stdin.write("черновик\t");
     await tick(120);
-    assert.ok(plain(chunks).split("Select mode").length >= 3, "Tab при пустом вводе открывает выбор режима");
+    assert.ok(plain(chunks).split("Select mode").length >= 3, "Tab с черновиком открывает выбор режима");
+    const beforeCancel = chunks.length;
     stdin.write(ESC);
     await tick(700);
+    assert.match(plain(chunks.slice(beforeCancel)), /черновик/);
+    stdin.write("\x15/effort\r");
+    assert.ok(await waitForText(chunks, "Поиск уровня…"));
+    stdin.write("medium" + ENTER);
+    assert.ok(await waitForText(chunks, "сохранено в конфиг; провайдер пересоздан"));
+    assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).reasoningEffort, "medium");
+    stdin.write("/settings\rПровайдер модели\r");
+    assert.ok(await waitForText(chunks, "Поиск провайдера…"));
+    stdin.write(CTRL_P + "/set\rprotocol\r");
+    assert.ok(await waitForText(chunks, "Поиск протокола…"));
+    stdin.write("responses" + ENTER);
+    await tick();
+    assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).protocol, "responses");
+    stdin.write("/set contextTokens\rauto\r");
+    assert.ok(await waitForText(chunks, "контекст определяется автоматически"));
+    assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).contextTokens, undefined);
+    assert.equal(env.HARNESS_CTX, undefined);
     stdin.write("/exit\r");
     await tick(80);
     await done;
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TUI switches and persists the search provider without printing its key", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "harness-search-"));
+  const cfgPath = path.join(dir, "config.json");
+  const { stdin, stdout, chunks } = fakeTty();
+  const { promise: exited, resolve } = Promise.withResolvers<void>();
+  try {
+    const env = mockEnv(cfgPath, { HARNESS_SEARCH_PROVIDER: "builtin", BRAVE_SEARCH_API_KEY: "fake-hidden-token", HARNESS_SAVE_SESSIONS: "0" });
+    await startTui({ stdin, stdout, env, onExit: () => resolve() });
+    stdin.write("/search status\r");
+    assert.ok(await waitForText(chunks, "builtin → встроенный поиск"));
+    const beforeMenu = chunks.length;
+    stdin.write("/search\r");
+    assert.ok(await waitForText(chunks, "Провайдер веб-поиска"));
+    assert.match(plain(chunks.slice(beforeMenu)), /› +Встроенный поиск/);
+    stdin.write("brave");
+    stdin.write(ENTER);
+    assert.ok(await waitForText(chunks, "brave → Brave Search API"));
+    const config = readFileSync(cfgPath, "utf8");
+    assert.equal(JSON.parse(config).searchProvider, "brave");
+    assert.doesNotMatch(config + plain(chunks), /fake-hidden-token/);
+    stdin.write("/search builtin\r");
+    await tick();
+    assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).searchProvider, "builtin");
+    const beforeShortcut = chunks.length;
+    stdin.write("черновик\x1bs");
+    await tick();
+    assert.match(plain(chunks.slice(beforeShortcut)), /Провайдер веб-поиска/);
+    const beforeCancel = chunks.length;
+    stdin.write(CTRL_P);
+    await tick();
+    assert.match(plain(chunks.slice(beforeCancel)), /черновик/);
+  } finally {
+    stdin.write("\x03");
+    await exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TUI selects Chat Plus and opens the log of a background job", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "harness-chat-plus-"));
+  const cfgPath = path.join(dir, "config.json");
+  const { stdin, stdout, chunks } = fakeTty();
+  const { promise: exited, resolve } = Promise.withResolvers<void>();
+  try {
+    await startTui({ stdin, stdout, env: mockEnv(cfgPath, { HARNESS_SAVE_SESSIONS: "0" }), onExit: () => resolve() });
+    stdin.write("/mode chat plus\r");
+    assert.ok(await waitForText(chunks, "Chat Plus"));
+    assert.equal(JSON.parse(readFileSync(cfgPath, "utf8")).mode, "chat-plus");
+    stdin.write("/jobs start echo job-output-marker\r");
+    assert.ok(await waitForText(chunks, "/jobs log 1"));
+    stdin.write("/jobs\r");
+    assert.ok(await waitForText(chunks, "Фоновые задачи"));
+    assert.ok(await waitForText(chunks, "echo job-output-marker"));
+    const beforeLog = chunks.length;
+    stdin.write(CTRL_P + "/jobs log\r");
+    assert.ok(await waitForText(chunks, "Журнал фоновой задачи"));
+    stdin.write("job-output-marker" + ENTER);
+    assert.ok(await waitForText(chunks, "код 0"));
+    assert.match(plain(chunks.slice(beforeLog)), /job-output-marker/);
+  } finally {
+    stdin.write("\x03");
+    await exited;
     rmSync(dir, { recursive: true, force: true });
   }
 });

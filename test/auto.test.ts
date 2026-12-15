@@ -156,6 +156,35 @@ test("auto: 400 без chat_completions_disabled — ошибка пробрас
   }
 });
 
+test("auto: client_not_allowed объясняется без повтора запроса в обоих протоколах", async () => {
+  for (const path of ["/v1", "/v1/responses"]) {
+    for (const stream of [true, false]) {
+      const stub = stubRouter(() => Response.json({ error: { code: "client_not_allowed" } }, { status: 403 }));
+      try {
+        const provider = createAutoProvider({ baseUrl: `https://example.test${path}`, model: "m", stream });
+        await assert.rejects(provider.chat(MESSAGES, []), /HTTP 403.*client_not_allowed.*\/provider <имя>/);
+        assert.equal(stub.calls.length, 1);
+        assert.equal(stub.calls[0].body.stream, stream);
+      } finally {
+        stub.restore();
+      }
+    }
+  }
+});
+
+test("auto: прочие отказы в доступе сохраняют исходную причину без повтора", async () => {
+  for (const status of [401, 403]) {
+    const stub = stubRouter(() => new Response("permission denied", { status }));
+    try {
+      const provider = createAutoProvider({ baseUrl: "https://example.test/v1", model: "m" });
+      await assert.rejects(provider.chat(MESSAGES, []), new RegExp(`HTTP ${status}.*permission denied$`));
+      assert.equal(stub.calls.length, 1);
+    } finally {
+      stub.restore();
+    }
+  }
+});
+
 test("normalizeProtocol: легаси chat → chat-completions; неизвестное/пустое → auto", () => {
   assert.equal(normalizeProtocol("chat"), "chat-completions");
   assert.equal(normalizeProtocol("chat-completions"), "chat-completions");

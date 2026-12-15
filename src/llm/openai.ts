@@ -12,6 +12,7 @@ import type {
   ToolSpec,
 } from "../types.ts";
 import { parseSSE } from "./sse.ts";
+import { AccessDeniedError, providerHttpError } from "./protocol.ts";
 import { chatCompletionsUrl } from "./urls.ts";
 
 export interface OpenAICompatOptions {
@@ -55,7 +56,10 @@ export function createOpenAICompatProvider(opts: OpenAICompatOptions): Provider 
         model: opts.model,
         messages: toWireMessages(messages),
       };
-      if (tools.length) baseBody["tools"] = tools.map(toWireTool);
+      if (tools.length) {
+        baseBody["tools"] = tools.map(toWireTool);
+        if (opts2.toolChoice) baseBody["tool_choice"] = opts2.toolChoice;
+      }
       if (opts.temperature !== undefined) baseBody["temperature"] = opts.temperature;
       // max_tokens уходит только по явному запросу пользователя.
       if (opts.maxTokens !== undefined) baseBody["max_tokens"] = opts.maxTokens;
@@ -80,6 +84,7 @@ export function createOpenAICompatProvider(opts: OpenAICompatOptions): Provider 
             signal: opts2.signal,
           });
         } catch (err) {
+          opts2.signal?.throwIfAborted();
           if (isAbortError(err)) throw err; // отмена — не «сервер недоступен»
           throw new Error(`сервер недоступен (${url}): ${errMessage(err)}`);
         }
@@ -110,10 +115,9 @@ export function createOpenAICompatProvider(opts: OpenAICompatOptions): Provider 
           // сервер проигнорировал stream:true и вернул обычный JSON
           return await parseJsonResponse(resp, url, opts2);
         }
-        const text = await safeText(resp);
-        throw new Error(`HTTP ${resp.status} ${resp.statusText} от ${url}: ${text.slice(0, 300)}`);
+        throw await providerHttpError(resp, url);
       } catch (err) {
-        if (isAbortError(err) || streamedChars > 0) throw err;
+        if (isAbortError(err) || streamedChars > 0 || err instanceof AccessDeniedError) throw err;
         // стрим не дал ничего — один фолбэк на не-стрим, без дублирования
         const resp2 = await post(false);
         return await parseJsonResponse(resp2, url, opts2);
@@ -132,10 +136,7 @@ async function parseJsonResponse(
   url: string,
   opts2: ChatOptions,
 ): Promise<ProviderResponse> {
-  if (!resp.ok) {
-    const text = await safeText(resp);
-    throw new Error(`HTTP ${resp.status} ${resp.statusText} от ${url}: ${text.slice(0, 300)}`);
-  }
+  if (!resp.ok) throw await providerHttpError(resp, url);
   let json: {
     choices?: Array<{
       message?: {
@@ -280,6 +281,12 @@ async function streamChat(body: ReadableStream<Uint8Array>, opts2: ChatOptions):
 function toWireMessages(messages: ChatMessage[]): Array<Record<string, unknown>> {
   return messages.map((m) => {
     const out: Record<string, unknown> = { role: m.role, content: m.content };
+    if (m.role === "user" && m.images?.length) {
+      out.content = [
+        { type: "text", text: m.content ?? "" },
+        ...m.images.map(({ dataUrl }) => ({ type: "image_url", image_url: { url: dataUrl } })),
+      ];
+    }
     if (m.tool_calls?.length) {
       out["tool_calls"] = m.tool_calls.map((tc) => ({
         id: tc.id,
@@ -312,14 +319,6 @@ function normalizeStructuredToolCalls(raw: unknown[] | undefined) {
       };
     })
     .filter((c) => c.name);
-}
-
-async function safeText(resp: Response): Promise<string> {
-  try {
-    return await resp.text();
-  } catch {
-    return "";
-  }
 }
 
 function errMessage(err: unknown): string {

@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import type { ChatMessage } from "../types.ts";
+import { withoutImages } from "../images.ts";
 import type { AgentEvent } from "../agent/loop.ts";
 import { configPath } from "./config.ts";
 
@@ -15,6 +16,7 @@ export interface SessionTurn {
   events: TurnEvent[];
   state: "running" | "done" | "interrupted" | "error";
   note?: string;
+  resumable?: boolean;
 }
 
 interface SessionHeader {
@@ -69,6 +71,7 @@ function isEvent(event: unknown): event is TurnEvent {
 
 function isTurn(value: unknown): value is SessionTurn {
   return isObject(value) && typeof value.prompt === "string"
+    && (value.resumable === undefined || typeof value.resumable === "boolean")
     && ["running", "done", "interrupted", "error"].includes(String(value.state))
     && (value.note === undefined || typeof value.note === "string")
     && Array.isArray(value.events) && value.events.every(isEvent);
@@ -76,7 +79,7 @@ function isTurn(value: unknown): value is SessionTurn {
 
 function isMessage(value: unknown): value is ChatMessage {
   if (!isObject(value) || !["user", "assistant", "tool"].includes(String(value.role))) return false;
-  if (typeof value.content !== "string" && value.content !== null) return false;
+  if ("images" in value || (typeof value.content !== "string" && value.content !== null)) return false;
   if (value.role === "tool" && (typeof value.tool_call_id !== "string" || typeof value.name !== "string")) return false;
   if (value.tool_calls === undefined) return true;
   return value.role === "assistant" && Array.isArray(value.tool_calls) && value.tool_calls.every((call) =>
@@ -186,7 +189,7 @@ export class SessionStore {
       revision: session.revision + 1,
     };
     const textFields = new Set(["content", "arguments", "prompt", "text", "result", "note", "error"]);
-    const body = JSON.stringify({ version: 1, context: session.context, turns: session.turns },
+    const body = JSON.stringify({ version: 1, context: session.context.map(withoutImages), turns: session.turns },
       (key, value: unknown) => typeof value === "string" && textFields.has(key) ? redactSessionText(value, secrets) : value,
     );
     const content = JSON.stringify(header) + "\n" + body;

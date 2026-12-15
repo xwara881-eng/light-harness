@@ -61,13 +61,15 @@ export class Screen {
   statusLayout?: (width: number) => string;
   homeNotice: string[] = [];
   inputLines: string[] = [""];
+  inputImages?: Map<number, number>[];
   inputFooterLeft = "";
   inputFooterRight = "";
   inputPlaceholder = "";
   inputHint = "";
+  attachmentHint = "";
   menu: Menu | null = null;
   commandPrompt: string | null = null;
-  confirmState: { text: string; buttons: string[]; sel: number } | null = null;
+  confirmState: { text: string } | null = null;
   scroll = 0;
   follow = true;
   inputCursor: { line: number; col: number; masked: boolean } | null = null;
@@ -252,7 +254,7 @@ export class Screen {
     if (this.cachedLines !== this.inputLines || this.cachedWidth !== avail) {
       this.cachedLines = this.inputLines;
       this.cachedWidth = avail;
-      this.cachedSegs = layoutInputLines(this.inputLines, avail);
+      this.cachedSegs = layoutInputLines(this.inputLines, avail, this.inputImages);
     }
     let segs = this.cachedSegs;
     // На точной правой границе узкого поля курсор идёт на следующую
@@ -269,12 +271,12 @@ export class Screen {
       if (s.line < cur.line || (s.line === cur.line && s.colStart <= cur.col)) break;
       cursor--;
     }
-    const hint = !command && !!this.inputHint && R >= 10;
+    const hint = !command && !this.confirmState && !!(this.inputHint || this.attachmentHint) && R >= 10;
     const max = command ? R - 6 : home ? R - 7 - Number(hint) : Math.floor(R * 0.36);
     const rows = Math.max(1, Math.min(max, Math.max(segs.length, home && R >= 14 ? 3 : 1)));
     const first = Math.max(0, Math.min(segs.length - rows, cursor - Math.floor(rows / 2)));
     const gap = !command && !home && R >= 18 ? 1 : 0;
-    const height = this.confirmState ? 3 : rows + 2 + gap;
+    const height = rows + 2 + (this.confirmState ? 0 : gap);
     let top = home || command ? Math.max(1, Math.floor((R - height - Number(hint)) / 2))
       : R - height - 1 - Number(hint);
     if (home && this.homeNotice.length) {
@@ -285,7 +287,7 @@ export class Screen {
   }
 
   inputCursorPos(): { row: number; col: number } | null {
-    if (!this.inputCursor || this.menu || this.confirmState || this.rows < 8 || this.cols < 20) return null;
+    if (!this.inputCursor || this.menu || this.rows < 8 || this.cols < 20) return null;
     const e = this.editorLayout();
     const seg = e.segs[e.cursor];
     if (!seg) return null;
@@ -349,18 +351,33 @@ export class Screen {
 
   private drawEditor(frame: string[], e: EditorLayout): void {
     const left = " ".repeat(e.left);
-    const bar = barPrefix();
+    const bar = barPrefix(this.confirmState ? "mode" : "accent");
     const field = (content: string) => left + surfaceRow(bar + content, e.w);
     if (this.confirmState) {
-      const { text, buttons, sel } = this.confirmState;
-      frame[e.top] = field(paint("secondary", sanitizeExternal(text)));
-      frame[e.top + 1] = field(buttons.map((s, i) => i === sel ? paint("accent", `[ ${s} ]`) : paint("secondary", s)).join("  "));
+      frame[e.top] = field(paint("mode", sanitizeExternal(this.confirmState.text), BOLD));
+      for (let n = 0; n < e.rows; n++) frame[e.top + 1 + n] = field(expandTabs(e.segs[e.first + n]?.text ?? ""));
+      const hint = e.w >= 62 ? "y/да — разрешить · n/нет/Enter — отказать · Esc — прервать"
+        : e.w >= 35 ? "y — да · Enter — нет · Esc отмена" : "y/N · Enter нет";
+      frame[e.footer] = field(paint("secondary", hint));
+      return;
     } else {
       for (let i = e.top; i < e.footer; i++) {
         const n = i - e.top - 1;
-        const input = n >= 0 && n < e.rows ? e.segs[e.first + n]?.text ?? "" : "";
+        const seg = n >= 0 && n < e.rows ? e.segs[e.first + n] : undefined;
+        const input = seg?.text ?? "";
         const placeholder = n === 0 && this.homeActive && this.commandPrompt === null && e.segs.length === 1 && !input;
-        frame[i] = field(placeholder ? paint("secondary", this.inputPlaceholder) : expandTabs(input));
+        const badges = seg && this.inputImages?.[seg.line];
+        let line = expandTabs(input);
+        if (badges?.size && seg) {
+          // Apply ANSI only after measuring the text and expanding tabs.
+          let offset = 0;
+          line = line.replace(/\[Image \d+\]/g, (label) => {
+            const index = input.indexOf(label, offset);
+            offset = index + label.length;
+            return badges.has(seg.colStart + index) ? paint("bg", label, bgPrefix("accent"), BOLD) : label;
+          });
+        }
+        frame[i] = field(placeholder ? paint("secondary", this.inputPlaceholder) : line);
       }
     }
     if (this.commandPrompt !== null) {
@@ -369,9 +386,13 @@ export class Screen {
       frame[e.footer + 1] = left + paint("secondary", truncateVisual("Enter — подтвердить · Esc — отмена", e.w));
       return;
     }
-    const right = e.w >= 38 ? this.inputFooterRight : "";
+    let right = e.w >= 38 ? this.inputFooterRight : "";
+    if (right && e.w >= 68) {
+      const paste = process.platform === "win32" && e.w >= 94 ? "Alt+V вставка   " : "";
+      right = paint("secondary", paste + "Alt+I файлы   Alt+S поиск   ") + right;
+    }
     frame[e.footer] = field(fitSides(this.inputFooterLeft, right, e.w - BAR_WIDTH - 1));
-    if (e.hint) frame[e.footer + 1] = left + paint("secondary", truncateVisual(this.inputHint, e.w));
+    if (e.hint) frame[e.footer + 1] = left + paint("secondary", truncateVisual(this.inputHint || sanitizeExternal(this.attachmentHint), e.w));
   }
 
   frame(): string[] {
@@ -408,8 +429,9 @@ export class Screen {
       if (!command) {
         const title = paint("text", "Light Harness 1.0", BOLD);
         frame[Math.max(0, e.top - 2)] = " ".repeat(Math.floor((C - visibleLen(title)) / 2)) + title;
-        const keys = e.w >= 51 ? fitSides("Ctrl+P команды", fitSides("Ctrl+W папка", "Alt+M модели", Math.floor(e.w * 0.6)), e.w)
-          : fitSides("Ctrl+P", "Ctrl+W · Alt+M", e.w);
+        const keys = e.w >= 62
+          ? fitSides("Ctrl+P команды  Ctrl+W папка", "Alt+M модели  Alt+C подтверждения", e.w)
+          : fitSides("Ctrl+P · Ctrl+W", "Alt+M · Alt+C", e.w);
         if (R >= 16 && !e.hint) y++;
         if (y < R - 1) frame[y++] = pad + paint("secondary", keys);
       } else y++;

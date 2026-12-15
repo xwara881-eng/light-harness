@@ -114,6 +114,10 @@ export class ChatView {
     return "ok";
   }
 
+  reasoningSegments(): boolean[] {
+    return this.reasoningHistory.map((turn) => turn.expanded);
+  }
+
   setIconMode(mode: IconMode): void {
     this.iconMode = mode;
     this.updateStatusBar(this.lastModel ?? "", this.cwdHint, this.providerHint, this.lastMetrics);
@@ -404,9 +408,17 @@ export class ChatView {
   }
 
   showHelp(text: string): void {
-    this.closeStream();
-    const block = this.screen.pushBlock("system", text.split("\n").map(line =>
+    this.showSystemBlock(text.split("\n").map(line =>
       line.replace(/(\/[a-z-]+)/g, cmd => paint("accent", cmd))));
+  }
+
+  showReport(text: string): void {
+    this.showSystemBlock(sanitizeExternal(text).split("\n"));
+  }
+
+  private showSystemBlock(lines: string[]): void {
+    this.closeStream();
+    const block = this.screen.pushBlock("system", lines);
     this.screen.scrollToBlock(block);
     this.scheduleRender();
   }

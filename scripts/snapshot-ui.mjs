@@ -227,10 +227,10 @@ function save(name, s) {
   await tick(60);
 }
 
-// 04 — автовыполнение run_shell без подтверждения (решение владельца 12.12).
+// 04 — автовыполнение run_shell в режиме auto.
 {
   const s = await session({
-    envExtra: { HARNESS_MODE: "high" },
+    envExtra: { HARNESS_MODE: "high", HARNESS_CONFIRM: "auto" },
     mockScript: [
       { tool_calls: [{ id: "s1", name: "run_shell", arguments: { command: "echo snapshot-ok" } }] },
       { content: "продолжаем", tool_calls: [] },

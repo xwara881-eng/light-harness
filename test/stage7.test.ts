@@ -77,7 +77,7 @@ test("TUI resumes a recorded tool result without performing its write again", as
   second.stdin.write(`/workspace ${dir}\r`);
   await tick(130);
   assert.match(second.chunks.join(""), /первая задача выполнена/);
-  second.stdin.write("/tools\r");
+  second.stdin.write("/tools last\r");
   await tick(80);
   assert.match(second.chunks.join(""), /записано 8 символов/);
   assert.equal(readFileSync(entry, "utf8"), "changed independently");
@@ -86,7 +86,11 @@ test("TUI resumes a recorded tool result without performing its write again", as
   assert.equal(store.list(dir)[0]?.title, "Восстановленная задача");
   second.stdin.write("/session delete\r");
   await tick(80);
-  assert.equal(store.list(dir)[0]?.id, id, "открытие подтверждения не удаляет сессию");
+  assert.match(second.chunks.join(""), /Выберите сессию для удаления/);
+  assert.equal(store.list(dir)[0]?.id, id, "открытие списка не удаляет сессию");
+  second.stdin.write("\r");
+  await tick(80);
+  assert.equal(store.list(dir)[0]?.id, id, "выбор сессии ещё не удаляет её");
   second.stdin.write("\x1b[B\r");
   await tick(80);
   assert.deepEqual(store.list(dir), []);
