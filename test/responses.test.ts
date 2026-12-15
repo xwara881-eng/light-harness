@@ -169,6 +169,29 @@ test("responses: стрим — дельты текста и tool-calls из res
   }
 });
 
+test("responses: завершённый текст выводится один раз при отсутствующих дельтах", async () => {
+  let request = 0;
+  const stub = stubCapture(() => {
+    if (request++ === 0) return sseResponse([{ type: "response.completed", response: OK_TEXT }]);
+    return sseResponse([
+      { type: "response.output_text.delta", delta: "o" },
+      { type: "response.output_text.done", text: "ok" },
+      { type: "response.completed", response: { status: "completed" } },
+    ]);
+  });
+  try {
+    const provider = createResponsesProvider({ baseUrl: "http://x/v1", model: "test", stream: true });
+    for (let i = 0; i < 2; i++) {
+      const deltas: string[] = [];
+      const result = await provider.chat([{ role: "user", content: "Answer" }], [], { onText: delta => deltas.push(delta) });
+      assert.equal(result.content, "ok");
+      assert.equal(deltas.join(""), "ok");
+    }
+  } finally {
+    stub.restore();
+  }
+});
+
 test("responses: обрезанный стрим без response.completed не выполняет tool-calls", async () => {
   const sse = 'data: {"type":"response.output_text.delta","delta":"частично"}\n\n';
   const stub = stubCapture(
