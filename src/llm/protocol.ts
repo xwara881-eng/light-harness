@@ -8,6 +8,30 @@ import type { ApiProtocol } from "../types.ts";
 /** Подсказка значений для /set protocol (единая формулировка в UI). */
 export const PROTOCOL_HINT = "protocol: chat-completions | responses | auto (chat — старое имя)";
 
+/** Отказ в доступе не зависит от stream. Повтор может скрыть первую ошибку. */
+export class AccessDeniedError extends Error {}
+
+export async function providerHttpError(resp: Response, url: string): Promise<Error> {
+  const text = await resp.text().catch(() => "");
+  const prefix = `HTTP ${resp.status} ${resp.statusText} от ${url}`;
+  if (resp.status === 403) {
+    let code: unknown;
+    try {
+      code = JSON.parse(text)?.error?.code;
+    } catch {
+      // Прокси может вернуть обычный текст или HTML.
+    }
+    if (code === "client_not_allowed") {
+      return new AccessDeniedError(
+        `${prefix}: client_not_allowed. Провайдер не разрешает этот клиент. ` +
+        "Запустите поддерживаемый клиент или смените провайдера в Light Harness (/providers, /provider <имя>).",
+      );
+    }
+  }
+  const message = `${prefix}: ${text.slice(0, 300).replace(/data:image\/[^;]+;base64,[\w+/=]+/gi, "[изображение]")}`;
+  return resp.status === 401 || resp.status === 403 ? new AccessDeniedError(message) : new Error(message);
+}
+
 /**
  * Нормализация значения протокола из env/конфига/ввода пользователя.
  * Легаси-значение «chat» → «chat-completions»; неизвестное/пустое → «auto»
