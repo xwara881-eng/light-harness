@@ -53,6 +53,46 @@ export function decodeOutput(buf: Buffer): string {
   return new TextDecoder("utf-8").decode(buf);
 }
 
+export function spawnWorkspaceShell(command: string, cwd?: string) {
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !["HARNESS_API_KEY", "BRAVE_SEARCH_API_KEY"].includes(name.toUpperCase())));
+  return spawn(command, {
+    cwd,
+    env,
+    shell: true,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    // Give POSIX shells their own process group so cancellation reaches children.
+    detached: process.platform !== "win32",
+  });
+}
+
+export function stopWorkspaceShell(child: ReturnType<typeof spawnWorkspaceShell>): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  const killShell = () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  };
+  if (process.platform === "win32") {
+    const kill = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    const timer = setTimeout(() => { kill.kill(); }, 4_000);
+    kill.once("error", () => {
+      clearTimeout(timer);
+      killShell();
+    });
+    kill.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code !== 0) killShell();
+    });
+  } else {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      killShell();
+    }
+  }
+}
+
 export const runShellTool: Tool = {
   spec: {
     name: "run_shell",
@@ -74,20 +114,7 @@ export const runShellTool: Tool = {
       return Promise.reject(err);
     }
     return new Promise((resolve, reject) => {
-      const env = Object.fromEntries(Object.entries(process.env)
-        .filter(([name]) => name.toUpperCase() !== "HARNESS_API_KEY"));
-      const child = spawn(command, {
-        cwd: ctx.cwd,
-        shell: true,
-        env,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        // На POSIX ребёнок становится лидером собственной группы процессов:
-        // тогда process.kill(-pid) снимает всю группу (оболочку и её детей),
-        // а не только /bin/sh. На Windows группы не используются — там
-        // дерево снимается taskkill /T.
-        detached: process.platform !== "win32",
-      });
+      const child = spawnWorkspaceShell(command, ctx.cwd);
       let chunks: Buffer[] = [];
       let bytes = 0;
       let killed = false;
@@ -95,23 +122,7 @@ export const runShellTool: Tool = {
       const killTree = (): void => {
         if (killed) return;
         killed = true;
-        if (child.pid === undefined) return;
-        if (process.platform === "win32") {
-          // убиваем всё дерево (cmd.exe и его детей), а не только оболочку
-          spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-        } else {
-          // отрицательный pid = вся группа процессов ребёнка
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            // процесс уже мёртв — не ошибка
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              /* уже мёртв */
-            }
-          }
-        }
+        stopWorkspaceShell(child);
       };
 
       const onAbort = (): void => killTree();
@@ -141,6 +152,7 @@ export const runShellTool: Tool = {
       });
 
       child.on("close", (code) => {
+        ctx.onShellExit?.(killed ? null : code);
         clearTimeout(timer);
         ctx.signal?.removeEventListener("abort", onAbort);
         if (killed) {
