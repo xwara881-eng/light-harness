@@ -3,25 +3,29 @@
 // AgentEvent, confirm-гейт и reset(). Нулевые зависимости.
 //
 // Принципы: append-only вывод (без мерцания); статистика — по данным API
-// и настроенному окну контекста; подтверждения действий отключены (решение владельца
-// 12.12.2026 — рабочая папка доверенная); Ctrl+C прерывает
+// и настроенному окну контекста. Правила подтверждения задаются через /confirm. Ctrl+C прерывает
 // генерацию и НЕ закрывает приложение; в простое Ctrl+C / Ctrl+D — выход.
 
 import { Agent, generationReserveFor } from "../agent/loop.ts";
 import type { ChatMessage } from "../types.ts";
+import { droppedImagePaths, imageFileArgs, imageLabel, pickImageFiles, readClipboard, readImages, withoutImages } from "../images.ts";
 import type { AgentEvent } from "../agent/loop.ts";
-import { AGENT_MODES, MODE_TOOL_NAMES, agentModeLabel, parseAgentMode, systemPromptForMode, type AgentMode } from "../agent/modes.ts";
+import { AGENT_MODES, WEB_RESEARCH_CALL_LIMIT, MODE_MAX_STEPS, agentModeLabel, parseAgentMode, systemPromptForMode, usesWebResearch, type AgentMode } from "../agent/modes.ts";
+import {
+  activeRules, changeConfirmPolicy, confirmationGate, confirmStatus, describeCall, parseConfirmAnswer, resolveConfirmPolicy,
+  CONFIRM_HELP, CONFIRM_LABELS, CONFIRM_MODES, CONFIRM_RULES, CONFIRM_TOOLS, RULE_LABELS,
+  type ConfirmPolicy, type ConfirmTool, type ToolRules,
+} from "../confirm.ts";
 import { ROLE_OVERHEAD_TOKENS, TEMPLATE_BASE_TOKENS, serializeMessage } from "../agent/context.ts";
 import { estimateTokens } from "../agent/tokens.ts";
-import { builtinTools, toolSpecs } from "../tools/registry.ts";
-import { listDirTool } from "../tools/fs.ts";
-import { searchFilesTool } from "../tools/search.ts";
-import { globFilesTool } from "../tools/glob.ts";
+import { modeTools, toolSpecs } from "../tools/registry.ts";
+import { createWebSearchTool, parseSearchProvider, resolveWebSearchSettings, SEARCH_PROVIDERS, webSearchStatus, type SearchProvider } from "../tools/web.ts";
 import { resolveProviderFromEnv, isLocalBaseUrl, listModels, loadedContextTokens, loadedModelIds, type ResolvedProvider } from "../llm/resolve.ts";
 import { sameServerOrigin } from "../llm/urls.ts";
 import { normalizeProtocol, PROTOCOL_HINT } from "../llm/protocol.ts";
 import { ChatView, type TranscriptView } from "./chatview.ts";
-import { ScreenInput } from "./screen-input.ts";
+import { Jobs } from "./jobs.ts";
+import { ScreenInput, type ImagePrompt } from "./screen-input.ts";
 import { folderGlyph, glyph, ICON_MODES, isIconMode, providerUi, resolveIconMode } from "./glyphs.ts";
 import { loadConfig, saveConfig, resolveSettings, applySettingsToEnv, type HarnessConfig, type ProviderConfig, type ResolvedSettings } from "./config.ts";
 import { importOpenCodeFromProject } from "./opencode.ts";
@@ -32,7 +36,7 @@ import {
   newSession, redactSessionText, SessionStore, SESSION_VIEW_PAGE, sessionTitle,
   type SavedSession, type SessionTurn, type TurnEvent,
 } from "./sessions.ts";
-import { truncateVisual } from "./style.ts";
+import { sanitizeExternal, truncateVisual } from "./style.ts";
 import {
   addRecentWorkspace,
   isDir,
@@ -47,11 +51,14 @@ export interface TuiIo {
   stdin: NodeJS.ReadStream & { setRawMode?: (on: boolean) => void };
   stdout: NodeJS.WriteStream;
   env: Record<string, string | undefined>;
+  readClipboardImage?: typeof readClipboard;
+  pickImageFiles?: typeof pickImageFiles;
   /** Выход сессии: в продакшене process.exit, в тестах — запись кода. */
   onExit?: (code: number) => void;
 }
 
 function savedContext(messages: ChatMessage[]): ChatMessage[] {
+  messages = messages.map(withoutImages);
   // Keep complete user turns so the context cannot start with orphaned tool results.
   let size = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -79,19 +86,36 @@ const HELP = [
   "  /clear            — очистить экран (контекст и история сессии сохраняются)",
   "  /reset            — сбросить контекст диалога",
   "  /workspace [path] — выбрать/сменить workspace",
-  "  /sessions         — история сессий, /session help — управление",
+  "  /sessions · /session — выбор сессии и управление",
   "  /model            — выбрать модель и провайдера (меню + список с сервера)",
-  "  /mode [minimal|normal|high] — доступные инструменты агента",
+  "  /mode [minimal|normal|high|chat-plus] — режим агента",
+  "  /confirm          — подтверждения действий и правила инструментов",
+  "  /resume           — продолжить последнюю прерванную задачу",
+  '  /image ["файл" [вопрос]] — меню вложений · Ctrl+V / Alt+V — вставить',
+  `  /search [${SEARCH_PROVIDERS.join("|")}] — провайдер веб-поиска`,
+  "  /jobs            — фоновые команды и их вывод",
   "  /settings         — настройки     /status — подключение и контекст",
-  "  /reasoning        — раскрывать/сворачивать reasoning",
-  "  /tools [N|list]   — результаты инструментов · Ctrl+O раскрыть группу",
-  "  /set ключ значение — /set покажет список ключей",
-  "  /providers, /provider <имя> — список и смена провайдера",
+  "  /reasoning [N|expand|collapse] — отображение reasoning",
+  "  /tools [N|last|list] — результаты инструментов · Ctrl+O раскрыть группу",
+  "  /set [ключ [значение]] — выбрать или изменить настройку",
+  "  /providers · /provider [имя] — выбрать провайдера модели",
   "  /import-opencode  — импортировать провайдеры из opencode.json",
-  "  /history          — запросы       /q, /exit, Ctrl+D — выход",
+  "  /history [list]   — выбрать прошлый запрос   /q, /exit — выход",
   "Alt+Enter: строка · ↑/↓: история · Ctrl+Z: Undo · PgUp/PgDn: прокрутка",
-  "Ctrl+P: палитра · Ctrl+W: папка · Alt+M: модели · Tab: режим или команда",
+  "Ctrl+P: палитра · Ctrl+W: папка · Alt+M: модели · Alt+C: подтверждения",
+  "Tab: режим или команда · Alt+I: вложения · Alt+S: веб-поиск",
 ].join("\n");
+
+const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high"] as const;
+const MANUAL_SETTINGS = {
+  baseUrl: "Базовый URL провайдера",
+  apiKey: "Ключ API",
+  userAgent: "User-Agent",
+  contextTokens: "Контекст в токенах",
+  maxSteps: "Максимум шагов",
+  maxOutputTokens: "Максимум токенов ответа",
+} as const;
+type ManualSetting = keyof typeof MANUAL_SETTINGS;
 
 export async function startTui(io: TuiIo): Promise<void> {
   const { stdin, stdout, env } = io;
@@ -102,6 +126,7 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   let cfg = loadConfig(env);
   let settings = resolveSettings(cfg, env);
+  let confirmations = resolveConfirmPolicy(cfg, env);
   // U13: режим глифов из env/конфига; auto = ascii (детекция шрифта не универсальна).
   chat.setIconMode(resolveIconMode(env, settings.icons));
   // L05: фиксируем исходное состояние env ДО applySettingsToEnv — она
@@ -127,9 +152,10 @@ export async function startTui(io: TuiIo): Promise<void> {
   applySettingsToEnv(settings, env);
   let resolved: ResolvedProvider = await resolveProviderFromEnv(env as NodeJS.ProcessEnv);
 
-  const allTools = [...builtinTools(), globFilesTool, searchFilesTool, listDirTool];
-  const toolsForMode = (agentMode: AgentMode) =>
-    allTools.filter((tool) => MODE_TOOL_NAMES[agentMode].includes(tool.spec.name));
+  let searchOverride: SearchProvider | undefined;
+  const searchSettings = () => resolveWebSearchSettings(env, cfg.searchProvider, searchOverride);
+  const webTool = createWebSearchTool({}, searchSettings);
+  const toolsForMode = (agentMode: AgentMode) => modeTools(agentMode, webTool);
   const history: string[] = [];
   /**
    * Этап 5 (N03): корень workspace. Инструменты получают его через ToolContext
@@ -137,6 +163,9 @@ export async function startTui(io: TuiIo): Promise<void> {
    * workspace создаёт нового агента (сессии привязаны к workspace).
    */
   let workspaceRoot = process.cwd();
+  let pastingImage = false;
+  let restoreDraft: (() => void) | undefined;
+  const jobs = new Jobs();
   const sessionStore = new SessionStore(env);
   const sessionsEnabled = (): boolean => env.HARNESS_SAVE_SESSIONS !== "0" && cfg.saveSessions !== false;
   let savedSession: SavedSession = newSession();
@@ -174,15 +203,18 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   async function refreshContextWindow(): Promise<void> {
     const current = resolved;
-    if (current.kind !== "lmstudio" || !isLocalBaseUrl(settings.baseUrl) || !current.model
+    if ((current.kind !== "lmstudio" && current.kind !== "openai") || !isLocalBaseUrl(settings.baseUrl) || !current.model
       || contextWindow() !== undefined || detectedWindows.has(current)) return;
     // LM Studio может загрузить модель только при первом запросе.
     // Повторяем чтение конфигурации экземпляра после ответа, не задерживая чат.
     detectedWindows.set(current, undefined);
     const total = await loadedContextTokens(settings.baseUrl, settings.apiKey, current.model);
-    if (total === undefined) return;
+    if (total === undefined) { detectedWindows.delete(current); return; }
     detectedWindows.set(current, total);
-    if (resolved === current && !reconfiguring) renderer.updateMetrics(usageMetrics());
+    if (resolved === current && !reconfiguring) {
+      sessionAgent.opts.contextTokens = contextWindow();
+      renderer.updateMetrics(usageMetrics());
+    }
   }
   // Текст уже прозвучавшего стриминга текущего сегмента: финальный ответ
   // повторно не печатаем (иначе дублирование).
@@ -190,25 +222,27 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   let sessionAgent: Agent;
 
-  function makeAgent(): Agent {
+  function makeAgent(resetImages = true): Agent {
+    if (resetImages) {
+      restoreDraft = undefined;
+      editor.clearImages();
+    }
     const agent = new Agent(resolved.provider, toolsForMode(settings.mode), {
       mode: settings.mode,
       cwd: workspaceRoot,
-      contextTokens: settings.contextTokens ?? resolved.contextTokens,
+      contextTokens: contextWindow(),
       generationReserve: resolved.generationReserve,
       tokenCounter: resolved.counter,
       maxSteps: settings.maxSteps,
       onEvent,
-      // Подтверждение действий отключено по решению владельца (12.12.2026):
-      // рабочая папка — доверенная зона, инструменты выполняются сразу.
-      // Гейт confirm в ядре остаётся (опциональный opts.confirm).
+      confirm: confirmationGate(() => confirmations, askForTool),
     });
     agent.history.push(...savedSession.context);
     return agent;
   }
 
   function sessionSecrets(): string[] {
-    return [settings.apiKey, cfg.apiKey, env.HARNESS_API_KEY, ...Object.values(cfg.providers ?? {}).map((p) => p?.apiKey)]
+    return [settings.apiKey, cfg.apiKey, env.HARNESS_API_KEY, env.BRAVE_SEARCH_API_KEY, ...Object.values(cfg.providers ?? {}).map((p) => p?.apiKey)]
       .filter((key): key is string => !!key);
   }
 
@@ -237,6 +271,12 @@ export async function startTui(io: TuiIo): Promise<void> {
       else recordingTurn.events.push({ ...e } as TurnEvent);
     }
     switch (e.type) {
+      case "step":
+        if (recordingTurn && e.n > 1) {
+          renderer.waiting(true);
+          if (e.n === 2) void refreshContextWindow();
+        }
+        break;
       case "text_delta":
         streamedSegment += e.text;
         renderer.streamDelta(hideSecrets(e.text));
@@ -268,19 +308,29 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (recordingTurn && (e.type === "tool_call" || e.type === "tool_result" || e.type === "tool_parse_error")) persistSession();
   };
 
-  sessionAgent = makeAgent();
-
   const editor = new ScreenInput(chat.screen, stdin, stdout, {
     onResize: () => renderer.onResize(),
     history,
-    onSubmit: (text) => {
+    canSubmit: (text) => {
+      if (pastingImage && !/^\/(?:q|quit|exit)$/.test(text.trim())) {
+        chat.screen.attachmentHint = "Вставка ещё идёт. Нажмите Enter после появления метки.";
+        chat.screen.render();
+        return false;
+      }
+      if (sessionState !== "idle" && !text.trimStart().startsWith("/")) {
+        renderer.system("(запрос сохранён в поле ввода — отправить можно после завершения ответа)", "gray");
+        return false;
+      }
+      return true;
+    },
+    onSubmit: (text, prompt) => {
       if (pendingConfirm) {
         // Решение принимает сам гейт: неизвестный ответ — повтор вопроса,
         // pendingConfirm остаётся установленным.
         pendingConfirm(text);
         return;
       }
-      void handleLine(text);
+      void handleLine(text, prompt);
     },
     onCancel: () => {
       // Esc/Ctrl+C: мастер отменяется возвратом в чат (терминал не ломается);
@@ -306,6 +356,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         renderer.clearHomeNotice();
         renderer.showCommandInput(null);
         editor.exitMaskMode();
+        resumeDraft();
         return;
       }
       if ((sessionState === "generating" || sessionState === "confirming") && controller) {
@@ -327,16 +378,28 @@ export async function startTui(io: TuiIo): Promise<void> {
     onAgentMode: () => openModeMenu(),
     onWorkspace: () => { if (!pendingInput) openWorkspaceMenu(); },
     onModels: () => { if (!pendingInput) void openModelMenu(); },
+    onConfirmModes: () => { if (!pendingInput) openConfirmMenu(); },
+    onSearchProviders: () => openSearchMenu(),
+    onPasteImage: (allowText) => { if (!menuBlocked()) void attachImage("paste", allowText); },
+    onImageMenu: () => openImageMenu(),
+    onPasteFiles: (text) => !pastingImage && !reconfiguring && attachDroppedFiles(text),
   });
+  sessionAgent = makeAgent(false);
 
   let pendingConfirm: ((answer: string) => void) | null = null;
   let confirmFinish: ((allowed: boolean) => void) | null = null;
 
+  let closing = false;
   function shutdown(code: number): void {
+    if (closing) return;
+    closing = true;
+    controller?.abort();
     editor.stop();
     chat.stop();
-    if (io.onExit) io.onExit(code);
-    else process.exit(code);
+    void jobs.close().then(() => {
+      if (io.onExit) io.onExit(code);
+      else process.exit(code);
+    });
   }
 
   /**
@@ -346,8 +409,64 @@ export async function startTui(io: TuiIo): Promise<void> {
    */
   let reconfiguring = false;
 
-  async function handleLine(raw: string): Promise<void> {
-    const text = raw.trim();
+  function attachDroppedFiles(text: string, prompt?: ImagePrompt): boolean {
+    try {
+      const paths = droppedImagePaths(text);
+      if (!paths) return false;
+      if (prompt) editor.insertImages(prompt.images);
+      editor.insertImages(readImages(paths, workspaceRoot));
+    } catch (error) {
+      renderer.system(error instanceof Error ? error.message : String(error), "yellow");
+    }
+    return true;
+  }
+
+  async function attachImage(args: string, allowText = false): Promise<void> {
+    try {
+      if (args === "clear") {
+        editor.clearImages();
+      } else if (args === "list") {
+        renderer.system(imageLabel(editor.attachments) || "Нет ожидающих изображений", "gray");
+      } else if (args === "paste" || args === "pick") {
+        if (pastingImage) return;
+        pastingImage = true;
+        chat.screen.attachmentHint = args === "pick" ? "Выберите изображения…" : "Вставка из буфера…";
+        chat.screen.render();
+        const agent = sessionAgent;
+        const insert = editor.pasteTarget();
+        try {
+          const item = args === "pick" ? await (io.pickImageFiles ?? pickImageFiles)(workspaceRoot)
+            : await (io.readClipboardImage ?? readClipboard)(allowText);
+          if (closing || sessionAgent !== agent) return;
+          insert(() => {
+            if (typeof item === "string") {
+              const text = sanitizeExternal(item.replace(/\r\n?/g, "\n"));
+              if (!attachDroppedFiles(text)) editor.insertPaste(text);
+            } else editor.insertImages(Array.isArray(item) ? readImages(item, workspaceRoot) : [item]);
+          });
+        } finally {
+          pastingImage = false;
+          chat.screen.attachmentHint = "";
+          if (!closing) chat.screen.render();
+        }
+      } else {
+        const { files, question } = imageFileArgs(args);
+        editor.insertImages(readImages(files, workspaceRoot));
+        if (question) {
+          const images = editor.attachments;
+          const display = images.map((_, index) => `[Image ${index + 1}]`).join(" ") + " " + question;
+          editor.clearImages();
+          editor.addHistory(hideSecrets(question));
+          await runAgentTurn(question, { images, display });
+        }
+      }
+    } catch (error) {
+      if (!closing) renderer.system(error instanceof Error ? error.message : String(error), "yellow");
+    }
+  }
+
+  async function handleLine(raw: string, prompt?: ImagePrompt): Promise<void> {
+    const text = raw.trim() || (prompt ? "Опиши прикреплённые изображения." : "");
     if (reconfiguring) {
       renderer.system("(провайдер перенастраивается — подождите)", "gray");
       editor.setValue("");
@@ -365,6 +484,7 @@ export async function startTui(io: TuiIo): Promise<void> {
       pendingInput = null;
       renderer.showCommandInput(null);
       editor.exitMaskMode();
+      resumeDraft();
       return;
     }
     // Мастер раньше проверки на пустоту: пустой Enter в шагах URL/модели —
@@ -378,29 +498,32 @@ export async function startTui(io: TuiIo): Promise<void> {
       editor.setValue("");
       return;
     }
+    // Some terminals insert paths as ordinary keystrokes, without bracketed paste.
+    if (sessionState === "idle" && attachDroppedFiles(text, prompt)) return;
     if (text.startsWith("/")) {
+      if (prompt) editor.insertImages(prompt.images);
       // Команды и /set (который может нести apiKey) в историю не пишем.
       await runCommand(text);
       return;
     }
-    // Новый агент-ход во время генерации не запускаем: сохраняем текст в
-    // редакторе, чтобы его можно было править и отправить после текущего хода.
-    if (sessionState !== "idle") {
-      renderer.system("(запрос сохранён в поле ввода — отправить можно после завершения ответа)", "gray");
-      editor.setValue(raw);
-      return;
-    }
-    editor.addHistory(hideSecrets(raw));
-    await runAgentTurn(text);
+    editor.addHistory(hideSecrets(prompt ? text : raw));
+    await runAgentTurn(text, prompt);
   }
 
-  async function runAgentTurn(text: string): Promise<void> {
-    const turn: SessionTurn = { prompt: hideSecrets(text), events: [], state: "running" };
+  function resumableTurn(): SessionTurn | undefined {
+    const last = savedSession.turns.at(-1);
+    return last?.resumable && (last.state === "error" || last.state === "interrupted") ? last : undefined;
+  }
+
+  async function runAgentTurn(text: string, prompt?: ImagePrompt, previous?: SessionTurn): Promise<void> {
+    const checkpoint = previous?.events.filter(e => e.type === "tool_call" || e.type === "tool_result" || e.type === "tool_parse_error") ?? [];
+    const turn: SessionTurn = { prompt: hideSecrets(prompt?.display ?? text), events: checkpoint.slice(), state: "running", resumable: !prompt?.images.length };
     if (!savedSession.title) savedSession.title = sessionTitle(turn.prompt);
-    savedSession.turns.push(turn);
+    if (previous) savedSession.turns[savedSession.turns.length - 1] = turn;
+    else savedSession.turns.push(turn);
     recordingTurn = turn;
     persistSession();
-    renderer.user(turn.prompt);
+    renderer.user(previous ? `/resume · ${turn.prompt}` : turn.prompt);
     // ScreenInput и ChatView используют общий кадровый рендер; поле ввода
     // остаётся доступным, пока ответ стримится.
     sessionState = "generating";
@@ -413,20 +536,20 @@ export async function startTui(io: TuiIo): Promise<void> {
     const agent = sessionAgent;
     agent.opts.signal = controller.signal;
     try {
-      const answer = await agent.send(text);
+      const answer = await agent.send(text, prompt?.images, checkpoint);
       renderer.waiting(false);
       renderer.endStream();
       // Печатать только то, что НЕ прозвучало стримингом (служебные ответы).
       if (answer && answer !== streamedSegment) {
         if (streamedSegment && !streamedSegment.endsWith("\n")) renderer.blank();
-        const displayed = hideSecrets(answer);
+        const displayed = hideSecrets(answer.startsWith(streamedSegment) ? answer.slice(streamedSegment.length) : answer);
         renderer.streamDelta(displayed.endsWith("\n") ? displayed.slice(0, -1) : displayed);
         renderer.endStream();
-        turn.note = answer;
+        turn.note = displayed;
       }
       turn.state = answer.startsWith("[harness]") ? "error" : "done";
       if (turn.state === "done") savedSession.context = savedContext(agent.history.slice(1));
-      else sessionAgent = makeAgent();
+      else sessionAgent = makeAgent(false);
     } catch (err) {
       renderer.waiting(false);
       renderer.endStream();
@@ -434,9 +557,10 @@ export async function startTui(io: TuiIo): Promise<void> {
       turn.state = err instanceof Error && err.name === "AbortError" ? "interrupted" : "error";
       turn.note = turn.state === "interrupted" ? "[прервано]" : `[ошибка] ${hideSecrets(msg)}`;
       renderer.system(turn.note, "yellow");
-      sessionAgent = makeAgent();
+      sessionAgent = makeAgent(false);
     } finally {
       recordingTurn = undefined;
+      if (resumableTurn()) renderer.system("Продолжить задачу · /resume", "gray");
       persistSession();
       agent.opts.signal = undefined;
       sessionState = "idle";
@@ -451,11 +575,53 @@ export async function startTui(io: TuiIo): Promise<void> {
     }
   }
 
-  // ---- гейт подтверждения отключён (решение владельца, 12.12.2026) ----
-  // Инструменты в рабочей папке выполняются без вопросов. Механика
-  // confirm-режима редактора (enterConfirmMode и др.) сохранена в
-  // screen-input.ts на случай future-опций; agent.opts.confirm больше
-  // не передаётся.
+  // Ввод подтверждения живёт отдельно от запроса, его вложений и истории.
+  function askForTool(name: string, argsText: string): Promise<boolean> {
+    const signal = controller?.signal;
+    if (closing || !signal || signal.aborted || stdin.readableEnded || stdin.destroyed) return Promise.resolve(false);
+    sessionState = "confirming";
+    const restore = editor.suspendDraft();
+    const screen = chat.screen;
+    const details = sanitizeExternal(hideSecrets(describeCall(name, argsText)));
+    const block = screen.pushBlock("system", [sanitizeExternal(workspaceRoot), ...details.split("\n")]);
+    const title = `выполнить? ${name}`;
+    screen.confirmState = { text: title };
+    editor.enterConfirmMode();
+    screen.scrollToBlock(block);
+    screen.render();
+    return new Promise((resolve) => {
+      const finish = (allowed: boolean): void => {
+        if (confirmFinish !== finish) return;
+        confirmFinish = null;
+        pendingConfirm = null;
+        signal.removeEventListener("abort", onAbort);
+        stdin.off("end", onEnd);
+        stdin.off("close", onEnd);
+        screen.removeBlock(block);
+        screen.confirmState = null;
+        screen.scrollToBottom();
+        editor.exitConfirmMode(false);
+        restore();
+        sessionState = "generating";
+        resolve(allowed);
+      };
+      const onAbort = () => finish(false);
+      const onEnd = () => shutdown(0);
+      confirmFinish = finish;
+      pendingConfirm = (answer) => {
+        const decision = parseConfirmAnswer(answer);
+        if (decision === "unknown") {
+          screen.confirmState = { text: `${title} · введите да или нет` };
+          screen.render();
+          return;
+        }
+        finish(decision === "allow");
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      stdin.once("end", onEnd);
+      stdin.once("close", onEnd);
+    });
+  }
 
   // ---- команды ----
   async function runCommand(text: string): Promise<void> {
@@ -466,14 +632,19 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (sessionState === "generating" || sessionState === "confirming") {
       const mutating =
         cmd === "reset" ||
+        cmd === "resume" ||
+        cmd === "image" ||
         cmd === "model" ||
         cmd === "mode" ||
+        cmd === "confirm" ||
+        (cmd === "search" && rest[0] !== "status") ||
         cmd === "set" ||
         cmd === "effort" ||
         cmd === "clear" ||
         cmd === "session" ||
         cmd === "sessions" ||
         cmd === "provider" ||
+        (cmd === "providers" && rest[0] !== "list") ||
         cmd === "import-opencode" ||
         cmd === "workspace";
       if (mutating) {
@@ -482,16 +653,44 @@ export async function startTui(io: TuiIo): Promise<void> {
       }
     }
     switch (cmd) {
+      case "resume": {
+        const previous = resumableTurn();
+        if (previous) await runAgentTurn(previous.prompt, undefined, previous);
+        else renderer.system("Нет прерванной текстовой задачи для продолжения", "gray");
+        break;
+      }
       case "help":
         renderer.showHelp(HELP);
         break;
+      case "confirm": {
+        const tool = rest.length === 1 ? CONFIRM_TOOLS.find((name) => name === rest[0]?.toLowerCase()) : undefined;
+        if (!rest.length) openConfirmMenu();
+        else if (tool) openToolRuleMenu(tool);
+        else if (rest[0] === "status") renderer.showReport(confirmStatus(confirmations));
+        else if (rest.length === 1 && rest[0]?.toLowerCase() === "custom") openConfirmRules();
+        else {
+          const next = changeConfirmPolicy(confirmations, rest);
+          if (next) saveConfirmPolicy(next);
+          else renderer.showReport(CONFIRM_HELP);
+        }
+        break;
+      }
+      case "image": {
+        const args = text.slice("/image".length).trim();
+        if (args) await attachImage(args);
+        else openImageMenu();
+        break;
+      }
       case "clear":
         renderer.clear();
         renderer.system("(экран очищен; контекст и история сессии сохранены — /reset сбрасывает контекст)", "gray");
         break;
       case "reset":
+        editor.clearImages();
         sessionAgent.reset();
         savedSession.context = [];
+        const previous = resumableTurn();
+        if (previous) previous.resumable = false;
         if (savedSession.revision || savedSession.turns.length) persistSession();
         streamedSegment = "";
         renderer.system("(контекст сброшен)", "gray");
@@ -508,68 +707,71 @@ export async function startTui(io: TuiIo): Promise<void> {
         shutdown(0);
         break;
       case "reasoning": {
-        // /reasoning — переключить все сегменты; /reasoning <n> — раскрыть
-        // или свернуть КОНКРЕТНЫЙ завершённый сегмент (этап 5 final п.8).
         const arg = rest[0];
-        if (arg) {
+        if (!arg || arg === "display") {
+          openReasoningMenu(arg !== "display");
+        } else if (arg === "expand" || arg === "collapse") {
+          setReasoningExpanded(arg === "expand");
+        } else {
           const n = Number(arg);
           if (!Number.isInteger(n) || n < 1) {
-            renderer.system("/reasoning <n> — номер сегмента (1-based); без числа — все", "yellow");
+            renderer.system("/reasoning [номер сегмента | expand | collapse]", "yellow");
             break;
           }
           const r = renderer.toggleSegment(n);
           if (r === "empty") renderer.system("(скрытого reasoning нет)", "gray");
           else if (r === "range") renderer.system(`сегмент #${n} не найден`, "yellow");
-          break;
         }
-        settings.reasoningExpanded = !settings.reasoningExpanded;
-        renderer.setReasoningExpanded(settings.reasoningExpanded);
-        persist();
-        renderer.system(settings.reasoningExpanded ? "(reasoning раскрывается)" : "(reasoning сворачивается)", "gray");
         break;
       }
       case "tools": {
-        // /tools — последний результат; /tools <n> — вызов №n (включая
-        // предыдущие, этап 5 final п.7); /tools list — журнал вызовов.
         const arg = rest[0];
+        if (!arg) {
+          openToolResultsMenu();
+          break;
+        }
+        if (arg === "last") {
+          renderer.printLastFullResult();
+          break;
+        }
         if (arg === "list") {
           const calls = renderer.listToolCalls();
           renderer.system(calls.length ? calls.join("\n") : "(вызовов инструментов ещё не было)", "gray");
           break;
         }
-        if (arg) {
-          const n = Number(arg);
-          if (!Number.isInteger(n) || n < 1) {
-            renderer.system("/tools <n> — номер вызова (/tools list — журнал)", "yellow");
-            break;
-          }
-          const r = renderer.printToolResult(n);
-          if (r === "empty") renderer.system("(результатов инструментов ещё не было)", "gray");
-          else if (r === "range") renderer.system(`вызов #${n} не найден (/tools list — журнал)`, "yellow");
+        const n = Number(arg);
+        if (!Number.isInteger(n) || n < 1) {
+          renderer.system("/tools [номер вызова | last | list]", "yellow");
           break;
         }
-        renderer.printLastFullResult();
+        const r = renderer.printToolResult(n);
+        if (r === "empty") renderer.system("(результатов инструментов ещё не было)", "gray");
+        else if (r === "range") renderer.system(`вызов #${n} не найден (/tools list — журнал)`, "yellow");
         break;
       }
       case "effort": {
-        // Уровень reasoning-effort: только реально поддерживаемые значения.
-        const v = (rest[0] ?? "").trim().toLowerCase();
-        if (!v || v === "list") {
-          renderer.system(
-            `текущий effort: ${settings.reasoningEffort ?? "—"}; /effort <none|minimal|low|medium|high> — установить`,
-            "gray",
-          );
+        const effort = rest[0]?.toLowerCase();
+        if (!effort) {
+          openEffortMenu();
           break;
         }
-        if (v !== "none" && v !== "minimal" && v !== "low" && v !== "medium" && v !== "high") {
-          renderer.system("effort: none | minimal | low | medium | high", "yellow");
+        if (effort === "list") {
+          renderer.system(`текущий effort: ${settings.reasoningEffort || "none"} · ${REASONING_EFFORTS.join(" | ")}`, "gray");
           break;
         }
-        await applySet("reasoningEffort", v === "none" ? "" : v);
+        if (!REASONING_EFFORTS.some((level) => level === effort)) {
+          renderer.system(`effort: ${REASONING_EFFORTS.join(" | ")}`, "yellow");
+          break;
+        }
+        await applySet("reasoningEffort", effort === "none" ? "" : effort);
         break;
       }
       case "history":
-        renderer.system(history.slice(-20).map((h, i) => `${i + 1}. ${h}`).join("\n") || "(история пуста)", "gray");
+        if (rest[0] === "list") {
+          renderer.system(history.slice(-20).map((h, i) => `${i + 1}. ${h}`).join("\n") || "(история пуста)", "gray");
+        } else {
+          openHistoryMenu();
+        }
         break;
       case "status":
         renderer.system(statusText());
@@ -582,6 +784,37 @@ export async function startTui(io: TuiIo): Promise<void> {
       case "mode":
         if (rest.length) changeAgentMode(rest.join(" "));
         else openModeMenu();
+        break;
+      case "search": {
+        if (!rest.length) {
+          openSearchMenu();
+          break;
+        }
+        if (rest[0] === "status") {
+          renderer.system(webSearchStatus(searchSettings()));
+          break;
+        }
+        const provider = parseSearchProvider(rest.join(" "));
+        if (!provider) {
+          renderer.system(`Использование · /search ${SEARCH_PROVIDERS.join(" | ")} | status`, "yellow");
+          break;
+        }
+        const next = { ...cfg, searchProvider: provider };
+        try {
+          saveConfig(next, env);
+          cfg = next;
+          searchOverride = provider;
+          renderer.system(webSearchStatus(searchSettings()));
+        } catch (error) {
+          renderer.system(`Не удалось сохранить провайдер поиска: ${error instanceof Error ? error.message : String(error)}`, "yellow");
+        }
+        break;
+      }
+      case "jobs":
+        if (!rest.length) openJobsMenu();
+        else if (rest.length === 1 && rest[0] === "start") requestJobCommand();
+        else if (rest.length === 1 && (rest[0] === "log" || rest[0] === "stop")) openJobsMenu(rest[0]);
+        else runJobCommand(text.slice("/jobs".length).trimStart());
         break;
       case "workspace": {
         const p = rest.join(" ");
@@ -604,18 +837,23 @@ export async function startTui(io: TuiIo): Promise<void> {
         break;
       case "set": {
         const [key, ...valRest] = rest;
+        if (!key) {
+          openSettingsMenu();
+          break;
+        }
         const value = valRest.join(" ");
-        if (!key || !value) {
-          renderer.system(
-            "/set ключ значение: baseUrl | model | apiKey | contextTokens | protocol | userAgent | reasoningEffort | store | maxOutputTokens",
-            "yellow",
-          );
+        if (!value) {
+          openSetValueMenu(key);
           break;
         }
         await applySet(key, value);
         break;
       }
       case "providers": {
+        if (rest[0] !== "list") {
+          openProviderMenu();
+          break;
+        }
         const names = Object.keys(cfg.providers ?? {});
         if (!names.length) {
           renderer.system("(именованных провайдеров нет — /import-opencode или плоский /set)", "gray");
@@ -636,11 +874,11 @@ export async function startTui(io: TuiIo): Promise<void> {
       case "provider": {
         const name = rest[0];
         if (!name) {
-          renderer.system("/provider <имя> — переключить активного провайдера (/providers — список)", "yellow");
+          openProviderMenu();
           break;
         }
         if (!cfg.providers?.[name]) {
-          renderer.system(`провайдер не найден: ${name} (/providers — список)`, "yellow");
+          renderer.system(`провайдер не найден: ${name} (/providers — выбор)`, "yellow");
           break;
         }
         cfg.activeProvider = name;
@@ -691,7 +929,21 @@ export async function startTui(io: TuiIo): Promise<void> {
         break;
       case "contextTokens":
         settings.contextTokens = Number(value) || undefined;
+        if (!settings.contextTokens) delete env.HARNESS_CTX;
         break;
+      case "maxSteps": {
+        const limit = value.toLowerCase() === "auto" ? undefined : Number(value);
+        if (!validLimit("maxSteps", value)) return;
+        settings.maxSteps = limit;
+        if (limit === undefined) delete env.HARNESS_MAX_STEPS;
+        else env.HARNESS_MAX_STEPS = String(limit);
+        sessionAgent.opts.maxSteps = limit;
+        persist();
+        renderer.system(limit === undefined
+          ? `Лимит зависит от режима · ${MODE_MAX_STEPS[settings.mode]} шагов`
+          : `(сохранено: максимум шагов ${limit})`, "gray");
+        return;
+      }
       // Протокол API и опции (пункты 4 и 5): chat-completions | responses | auto.
       // Легаси «chat» нормализуем в «chat-completions» (старые конфиги работают).
       case "protocol": {
@@ -707,10 +959,12 @@ export async function startTui(io: TuiIo): Promise<void> {
         settings.reasoningEffort = value;
         break;
       case "store":
-        settings.store = value === "true" || value === "1";
+        settings.store = value.toLowerCase() === "auto" ? undefined : value === "true" || value === "1";
+        if (settings.store === undefined) delete env.HARNESS_STORE;
         break;
       case "maxOutputTokens":
         settings.maxOutputTokens = Number(value) || undefined;
+        if (!settings.maxOutputTokens) delete env.HARNESS_MAX_OUTPUT_TOKENS;
         break;
       case "userAgent":
         settings.userAgent = value;
@@ -746,7 +1000,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     reconfiguring = true;
     try {
       resolved = await resolveProviderFromEnv(env as NodeJS.ProcessEnv);
-      sessionAgent = makeAgent();
+      sessionAgent = makeAgent(key !== "contextTokens");
       // Этап 5 final п.12: метрики прошлого хода устарели после смены
       // модели/сервера; мета HomeScreen обновляется.
       renderer.resetMetrics();
@@ -756,6 +1010,11 @@ export async function startTui(io: TuiIo): Promise<void> {
       reconfiguring = false;
     }
     renderer.system("(сохранено в конфиг; провайдер пересоздан)", "gray");
+    if (key === "contextTokens") {
+      renderer.system(settings.contextTokens
+        ? `(сохранено: контекст ${settings.contextTokens} токенов)`
+        : "(контекст определяется автоматически)", "gray");
+    }
   }
 
   /** Обновляет запись активного провайдера в cfg.providers по изменённому ключу. */
@@ -852,6 +1111,8 @@ export async function startTui(io: TuiIo): Promise<void> {
       `эндпоинт: ${endpointLabel(settings.protocol)} · ${resolved.provider.name}`,
       `модель: ${settings.model ?? resolved.provider.name}`,
       `режим: ${agentModeLabel(settings.mode)}`,
+      `подтверждения · ${confirmations.mode} · /confirm`,
+      `шагов за запрос: ${settings.maxSteps ?? MODE_MAX_STEPS[settings.mode]}` + (usesWebResearch(settings.mode) ? ` · веб-вызовов до ${WEB_RESEARCH_CALL_LIMIT}` : ""),
       `cwd: ${workspaceRoot}`,
       `контекст: ${ctx}`,
       `соединение: ${resolved.note}`,
@@ -1034,6 +1295,10 @@ export async function startTui(io: TuiIo): Promise<void> {
    * показана, ввод продолжается.
    */
   let pendingInput: { prompt: string; masked?: boolean; onText: (text: string) => "done" | "retry" } | null = null;
+  function resumeDraft(): void {
+    restoreDraft?.();
+    restoreDraft = undefined;
+  }
   /** Текущая папка просмотра дерева (N02). */
   let browseDir: string | null = null;
 
@@ -1068,6 +1333,7 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   /** Меню недоступно, когда занят мастер или генерация (N03). */
   function menuBlocked(): boolean {
+    if (pastingImage) return true;
     if (reconfiguring) {
       renderer.system("(провайдер перенастраивается — подождите)", "gray");
       return true;
@@ -1087,6 +1353,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     onText: (text: string) => "done" | "retry",
     masked = false,
   ): void {
+    if (!pendingInput && editor.currentState.lines.some(Boolean)) restoreDraft = editor.suspendDraft();
     editor.exitMaskMode();
     pendingInput = { prompt, masked, onText };
     renderer.showCommandInput(prompt);
@@ -1095,6 +1362,14 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   function handleMenuCancel(): void {
     if (!activeMenu) return;
+    if (editingTool) {
+      openConfirmRules(editingTool);
+      return;
+    }
+    if (draftRules) {
+      openConfirmMenu();
+      return;
+    }
     // Отмена на любом шаге сценария добавления провайдера: старая
     // конфигурация не теряется (N07).
     addProv = null;
@@ -1116,14 +1391,22 @@ export async function startTui(io: TuiIo): Promise<void> {
     const items: MenuItem[] = [
       { label: "/workspace — выбрать workspace", value: "cmd:/workspace" },
       { label: "/sessions — сессии проекта", value: "cmd:/sessions" },
+      { label: "/session — управление сессиями", value: "cmd:/session" },
+      { label: "/resume — продолжить прерванную задачу", value: "cmd:/resume" },
       { label: "/model — модель и провайдер", value: "cmd:/model" },
       { label: "/mode — режим агента", value: "cmd:/mode" },
+      { label: "/confirm — подтверждения действий", value: "cmd:/confirm" },
+      { label: "/image — вложения · Alt+I", value: "cmd:/image" },
+      { label: "/search — провайдер веб-поиска · Alt+S", value: "cmd:/search" },
+      { label: "/jobs — фоновые команды", value: "cmd:/jobs" },
       { label: "/settings — настройки", value: "cmd:/settings" },
       { label: "/status — подключение и модель", value: "cmd:/status" },
-      { label: "/reasoning — раскрыть/свернуть reasoning", value: "cmd:/reasoning" },
-      { label: "/tools — последний результат инструмента", value: "cmd:/tools" },
+      { label: "/reasoning — отображение и сегменты reasoning", value: "cmd:/reasoning" },
+      { label: "/effort — уровень reasoning", value: "cmd:/effort" },
+      { label: "/tools — результаты инструментов", value: "cmd:/tools" },
       { label: "/history — запросы сессии", value: "cmd:/history" },
-      { label: "/providers — список провайдеров", value: "cmd:/providers" },
+      { label: "/provider — выбрать провайдера модели", value: "cmd:/provider" },
+      { label: "/providers list — список провайдеров", value: "cmd:/providers list" },
       { label: "/import-opencode — импорт из opencode.json", value: "cmd:/import-opencode" },
       { label: "/clear — очистить экран · история сохраняется", value: "cmd:/clear" },
       { label: "/reset — сбросить контекст", value: "cmd:/reset" },
@@ -1133,13 +1416,124 @@ export async function startTui(io: TuiIo): Promise<void> {
     openMenu(new Menu("Команды", items, { search: true, searchPlaceholder: "Введите команду…" }));
   }
 
+  function openSearchMenu(): void {
+    if (pendingInput || menuBlocked()) return;
+    const { provider: current, braveApiKey } = searchSettings();
+    const labels: Record<SearchProvider, string> = {
+      auto: "Автовыбор",
+      exa: "Exa",
+      brave: "Brave Search API",
+      builtin: "Встроенный поиск",
+    };
+    const menu = new Menu("Провайдер веб-поиска", SEARCH_PROVIDERS.map((provider) => ({
+      label: labels[provider],
+      searchText: provider,
+      value: `cmd:/search ${provider}`,
+      hint: [
+        provider === current ? "сейчас" : "",
+        provider === "auto" ? (braveApiKey ? "Brave Search API" : "Exa") : "",
+      ].filter(Boolean).join(" · "),
+    })), { searchPlaceholder: "Поиск провайдера…" });
+    menu.sel = SEARCH_PROVIDERS.indexOf(current);
+    openMenu(menu);
+  }
+
+  function openImageMenu(): void {
+    if (pendingInput || menuBlocked()) return;
+    const items: MenuItem[] = [];
+    if (process.platform === "win32" || io.pickImageFiles) {
+      items.push({ label: "Выбрать файлы…", value: "cmd:/image pick" });
+    }
+    items.push(
+      { label: "Ввести путь к файлу…", value: "image:path" },
+      { label: "Вставить из буфера", value: "cmd:/image paste" },
+    );
+    if (editor.attachments.length) {
+      items.push(
+        { label: "Показать вложения", value: "cmd:/image list", hint: String(editor.attachments.length) },
+        { label: "Убрать вложения", value: "cmd:/image clear" },
+      );
+    }
+    openMenu(new Menu("Вложения", items, { searchPlaceholder: "Поиск действия…" }));
+  }
+
+  function runJobCommand(args: string): void {
+    const output = hideSecrets(jobs.command(args, workspaceRoot));
+    if (output.includes("\n")) renderer.showReport(output);
+    else renderer.system(output);
+  }
+
+  function openJobsMenu(action?: "log" | "stop"): void {
+    if (menuBlocked()) return;
+    const items: MenuItem[] = action ? [] : [{ label: "Запустить команду", value: "job:start" }];
+    for (const job of jobs.list()) {
+      const label = `#${job.id} · ${job.status} · ${hideSecrets(job.command)}`;
+      if (action !== "stop") items.push({ label, value: `job:log ${job.id}` });
+      if (job.canStop && action !== "log") {
+        items.push({ label: action === "stop" ? label : `Остановить #${job.id}`, value: `job:stop ${job.id}` });
+      }
+    }
+    const title = action === "log" ? "Журнал фоновой задачи" : action === "stop" ? "Остановить фоновую задачу" : "Фоновые задачи";
+    const emptyMessage = action === "stop" ? "Нет активных задач" : "Фоновых задач пока нет";
+    openMenu(new Menu(title, items, { searchPlaceholder: "Поиск задачи…", emptyMessage }));
+  }
+
+  function requestJobCommand(): void {
+    if (menuBlocked()) return;
+    requestInput("Фоновая команда (Esc — отменить)", (command) => {
+      if (!command) return "retry";
+      runJobCommand(`start ${command}`);
+      return "done";
+    });
+  }
+
+  function openToolResultsMenu(): void {
+    if (menuBlocked()) return;
+    const calls = renderer.listToolCalls();
+    const items: MenuItem[] = calls.map((label, i) => ({ label, value: `cmd:/tools ${i + 1}` }));
+    items.reverse();
+    openMenu(new Menu("Результаты инструментов", items, {
+      searchPlaceholder: "Поиск вызова…", emptyMessage: "Результатов инструментов ещё не было",
+    }));
+  }
+
+  function openHistoryMenu(): void {
+    if (menuBlocked()) return;
+    const start = Math.max(0, history.length - 20);
+    const items: MenuItem[] = history.slice(start).map((label, i) => ({ label, value: `history:${start + i}` }));
+    items.reverse();
+    openMenu(new Menu("История запросов", items, {
+      searchPlaceholder: "Поиск запроса…", emptyMessage: "История пуста",
+      hints: "↑↓ выбор · Enter вставить в поле ввода · Esc назад",
+    }));
+  }
+
   /** Подтверждение пункта меню (Enter): диспетчер по префиксу значения. */
   async function handleMenuConfirm(value: string): Promise<void> {
+    if (value.startsWith("confirm:")) {
+      handleConfirmAction(value.slice("confirm:".length));
+      return;
+    }
+    if (value.startsWith("job:")) {
+      closeMenu();
+      if (value === "job:start") {
+        requestJobCommand();
+      } else {
+        runJobCommand(value.slice("job:".length));
+      }
+      return;
+    }
+    if (value.startsWith("history:")) {
+      const entry = history[Number(value.slice("history:".length))];
+      closeMenu();
+      if (entry) editor.insertDraftText(entry);
+      return;
+    }
     if (value.startsWith("session:")) {
       closeMenu();
       const [, action, id] = value.split(":");
       if (action === "new") sessionCommand(["new"]);
-      if (action === "open" && id) sessionCommand(["open", id]);
+      if ((action === "open" || action === "delete") && id) sessionCommand([action, id]);
       if (action === "deleted" && id) {
         try {
           sessionStore.remove(workspaceRoot, id);
@@ -1159,6 +1553,15 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (value.startsWith("cmd:")) {
       closeMenu();
       void runCommand(value.slice(4));
+      return;
+    }
+    if (value === "image:path") {
+      closeMenu();
+      requestInput("Путь к изображению (Esc — отменить)", (input) => {
+        if (!input) return "retry";
+        queueMicrotask(() => void attachImage(input));
+        return "done";
+      });
       return;
     }
     if (value === "ws:cur") {
@@ -1247,8 +1650,9 @@ export async function startTui(io: TuiIo): Promise<void> {
       await finishAddProvider(rest);
       return;
     }
-    if (value.startsWith("set:")) {
-      await handleSettingsAction(value);
+    if (value.startsWith("setinput:")) {
+      closeMenu();
+      requestSettingValue(value.slice("setinput:".length) as ManualSetting);
       return;
     }
     if (value.startsWith("seticons:")) {
@@ -1337,6 +1741,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         }
       }
     }
+    if (resumableTurn()) renderer.system("Продолжить задачу · /resume", "gray");
     lastUsage = {};
     streamedSegment = "";
   }
@@ -1351,20 +1756,26 @@ export async function startTui(io: TuiIo): Promise<void> {
     }
   }
 
-  function openSessionsMenu(): void {
+  function openSessionsMenu(action: "open" | "delete" = "open"): void {
     if (menuBlocked()) return;
     try {
       const icon = glyph("session", resolveIconMode(env, settings.icons));
-      const entries: MenuItem[] = !sessionsEnabled() ? [] : sessionStore.list(workspaceRoot).map((session) => ({
+      const enabled = sessionsEnabled();
+      const entries: MenuItem[] = !enabled ? [] : sessionStore.list(workspaceRoot).map((session) => ({
         label: session.title || "Новая сессия",
-        value: `session:open:${session.id}`,
+        value: `session:${action}:${session.id}`,
+        searchText: session.id,
         icon,
         hint: session.id === savedSession.id ? "текущая" : undefined,
       }));
-      openMenu(new Menu("Select session", [
-        ...entries,
-        { label: "Новая сессия", value: "session:new", action: true },
-      ], { searchPlaceholder: "Search session…" }));
+      const current = entries.findIndex((entry) => entry.hint === "текущая");
+      if (action === "open") entries.push({ label: "Новая сессия", value: "session:new", action: true });
+      const menu = new Menu(action === "open" ? "Select session" : "Выберите сессию для удаления", entries, {
+        searchPlaceholder: "Search session…",
+        emptyMessage: enabled ? "Сессий пока нет" : "История на диске отключена",
+      });
+      if (action === "delete" && current >= 0) menu.sel = current;
+      openMenu(menu);
     } catch (error) {
       renderer.system(`(сессии недоступны: ${error instanceof Error ? error.message : String(error)})`, "yellow");
     }
@@ -1383,7 +1794,11 @@ export async function startTui(io: TuiIo): Promise<void> {
           return;
         case "rename":
           if (!value) {
-            renderer.system("Введите имя: /session rename <имя>", "yellow");
+            requestInput("Новое имя сессии (Esc — отменить)", (name) => {
+              if (!name) return "retry";
+              sessionCommand(["rename", name]);
+              return "done";
+            });
             return;
           }
           savedSession.title = [...hideSecrets(value)].slice(0, 64).join("");
@@ -1419,6 +1834,15 @@ export async function startTui(io: TuiIo): Promise<void> {
             renderer.system(cfg.saveSessions ? "(сохранение сессий включено)" : "(сохранение сессий выключено)", "gray");
           }
           return;
+        case "save": {
+          const menu = new Menu("Сохранение сессий", [
+            { label: "Сохранять сессии", value: "cmd:/session on" },
+            { label: "Не сохранять сессии", value: "cmd:/session off" },
+          ], { searchPlaceholder: "Поиск варианта…" });
+          menu.sel = sessionsEnabled() ? 0 : 1;
+          openMenu(menu);
+          return;
+        }
         case "open":
         case "list":
         case "delete": {
@@ -1426,12 +1850,16 @@ export async function startTui(io: TuiIo): Promise<void> {
             renderer.system("(история на диске отключена)", "gray");
             return;
           }
+          if (!value && action !== "list") {
+            openSessionsMenu(action);
+            return;
+          }
           const entries = sessionStore.list(workspaceRoot);
           if (action === "list") {
             renderer.system(entries.map((entry) => `${entry.id}  ${entry.title || "Новая сессия"}`).join("\n") || "(сессий пока нет)");
             return;
           }
-          const id = value || savedSession.id;
+          const id = value;
           const entry = entries.find((candidate) => candidate.id === id);
           if (!entry) {
             renderer.system("(сессия не найдена в этом workspace)", "yellow");
@@ -1448,10 +1876,17 @@ export async function startTui(io: TuiIo): Promise<void> {
           return;
         }
         case undefined:
-          openSessionsMenu();
+          openMenu(new Menu("Управление сессиями", [
+            { label: "Открыть сессию…", value: "cmd:/sessions" },
+            { label: "Новая сессия", value: "cmd:/session new" },
+            { label: "Переименовать текущую…", value: "cmd:/session rename" },
+            { label: "Удалить сессию…", value: "cmd:/session delete" },
+            { label: "Показать ранние сообщения", value: "cmd:/session older" },
+            { label: "Сохранение сессий…", value: "cmd:/session save", hint: sessionsEnabled() ? "включено" : "выключено" },
+          ], { searchPlaceholder: "Поиск действия…" }));
           return;
         default:
-          renderer.system("/sessions — список\n/session new [имя] | rename <имя> | older\n/session list | open <id> | delete [id] | on | off");
+          renderer.system("/session — управление\n/session new [имя] | rename [имя] | older\n/session list | open [id] | delete [id] | save | on | off");
       }
     } catch (error) {
       renderer.system(`(сессия недоступна: ${error instanceof Error ? error.message : String(error)})`, "yellow");
@@ -1563,6 +1998,21 @@ export async function startTui(io: TuiIo): Promise<void> {
     items.push({ label: "Ввести ID модели вручную…", value: "model:manual", action: true });
     items.push({ label: "Добавить провайдера…", value: "model:add", action: true });
     return items;
+  }
+
+  function openProviderMenu(): void {
+    if (menuBlocked()) return;
+    const items: MenuItem[] = Object.entries(cfg.providers ?? {}).map(([name, profile]) => ({
+      label: name,
+      value: `model:prov:${name}`,
+      hint: name === settings.activeProvider ? "сейчас" : profile.model,
+      searchText: profile.model,
+    }));
+    const current = items.findIndex((item) => item.label === settings.activeProvider);
+    items.push({ label: "Добавить провайдера…", value: "model:add", action: true });
+    const menu = new Menu("Провайдер модели", items, { searchPlaceholder: "Поиск провайдера…" });
+    menu.sel = Math.max(0, current);
+    openMenu(menu);
   }
 
   async function handleModelAction(value: string): Promise<void> {
@@ -1809,79 +2259,202 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   // ---- Настройки (N09) ----
 
+  let draftRules: ToolRules | undefined;
+  let editingTool: ConfirmTool | undefined;
+
+  function saveConfirmPolicy(next: ConfirmPolicy): void {
+    const updated = { ...cfg, confirmMode: next.mode, confirmRules: next.custom };
+    try {
+      saveConfig(updated, env);
+    } catch (error) {
+      renderer.system(`Не удалось сохранить правила · ${error instanceof Error ? error.message : String(error)}`, "yellow");
+      return;
+    }
+    cfg = updated;
+    confirmations = next;
+    renderer.system(`Подтверждения · ${next.mode} · ${CONFIRM_LABELS[next.mode]}`, "gray");
+  }
+
+  function openConfirmMenu(): void {
+    if (menuBlocked()) return;
+    draftRules = undefined;
+    editingTool = undefined;
+    const menu = new Menu("Confirm Modes", CONFIRM_MODES.map((mode) => ({
+      value: `confirm:${mode}`, label: `${mode} · ${CONFIRM_LABELS[mode]}`,
+      hint: mode === confirmations.mode ? "сейчас" : undefined,
+    })), { searchPlaceholder: "Search...", hints: "↑↓ выбор · Enter применить или настроить · Esc назад" });
+    menu.sel = CONFIRM_MODES.indexOf(confirmations.mode);
+    openMenu(menu);
+  }
+
+  function openConfirmRules(selected?: ConfirmTool): void {
+    editingTool = undefined;
+    draftRules ??= { ...(confirmations.custom ?? activeRules(confirmations)) };
+    const items: MenuItem[] = CONFIRM_TOOLS.map((name) => ({
+      value: `confirm:${name}`, label: name, hint: RULE_LABELS[draftRules![name]],
+    }));
+    items.push({ label: "Сохранить и применить", value: "confirm:save", action: true });
+    const menu = new Menu("Свои правила · инструменты агента", items, {
+      searchPlaceholder: "Поиск инструмента…", hints: "Enter изменить · End к сохранению · Esc отменить правки",
+    });
+    if (selected) menu.sel = CONFIRM_TOOLS.indexOf(selected);
+    openMenu(menu);
+  }
+
+  function openToolRuleMenu(tool: ConfirmTool, draft?: ToolRules): void {
+    const current = (draft ?? activeRules(confirmations))[tool];
+    const menu = new Menu(`Правило · ${tool}`, CONFIRM_RULES.map((rule) => ({
+      label: RULE_LABELS[rule],
+      value: draft ? `confirm:${rule}` : `cmd:/confirm ${tool} ${rule}`,
+      searchText: rule,
+      hint: rule === current ? "сейчас" : undefined,
+    })), { searchPlaceholder: "Поиск правила…", hints: "Enter выбрать · Esc назад" });
+    menu.sel = CONFIRM_RULES.indexOf(current);
+    openMenu(menu);
+  }
+
+  function handleConfirmAction(action: string): void {
+    if (action === "custom") return openConfirmRules();
+    const tool = CONFIRM_TOOLS.find((name) => name === action);
+    if (tool && draftRules) {
+      editingTool = tool;
+      openToolRuleMenu(tool, draftRules);
+      return;
+    }
+    const rule = CONFIRM_RULES.find((name) => name === action);
+    if (rule && editingTool && draftRules) {
+      draftRules[editingTool] = rule;
+      return openConfirmRules(editingTool);
+    }
+    const next: ConfirmPolicy | undefined = action === "save" && draftRules
+      ? { mode: "custom", custom: draftRules } : changeConfirmPolicy(confirmations, [action]);
+    draftRules = undefined;
+    editingTool = undefined;
+    closeMenu();
+    if (next) saveConfirmPolicy(next);
+  }
+
   function openSettingsMenu(): void {
     if (menuBlocked()) return;
     const mode = resolveIconMode(env, settings.icons);
     const items: MenuItem[] = [
-      { label: "Модель и провайдер…", value: "set:model", icon: glyph("model", mode), hint: settings.model ?? "(не выбрана)" },
-      { label: "Reasoning", value: "set:reasoning", hint: settings.reasoningExpanded ? "раскрыт" : "свёрнут" },
-      { label: "Глифы (icons)", value: "set:icons", icon: glyph("settings", mode), hint: settings.icons },
-      { label: "Контекст (токены)", value: "set:ctx", hint: settings.contextTokens ? String(settings.contextTokens) : "авто" },
-      { label: "Максимум шагов", value: "set:steps", hint: settings.maxSteps ? String(settings.maxSteps) : "по умолчанию" },
-      { label: "Режим агента", value: "set:mode", hint: agentModeLabel(settings.mode) },
+      { label: "Модель", value: "cmd:/model", icon: glyph("model", mode), hint: settings.model ?? "(не выбрана)" },
+      { label: "Reasoning", value: "cmd:/reasoning display", hint: settings.reasoningExpanded ? "раскрыт" : "свёрнут" },
+      { label: "Уровень reasoning", value: "cmd:/effort", searchText: "reasoningEffort", hint: settings.reasoningEffort || "none" },
+      { label: "Глифы (icons)", value: "cmd:/set icons", icon: glyph("settings", mode), hint: settings.icons },
+      { label: "Контекст (токены)", value: "cmd:/set contextTokens", searchText: "contextTokens", hint: settings.contextTokens ? String(settings.contextTokens) : "авто" },
+      { label: "Максимум шагов", value: "cmd:/set maxSteps", searchText: "maxSteps", hint: settings.maxSteps ? String(settings.maxSteps) : `авто · ${MODE_MAX_STEPS[settings.mode]}` },
+      { label: "Максимум токенов ответа", value: "cmd:/set maxOutputTokens", searchText: "maxOutputTokens", hint: settings.maxOutputTokens ? String(settings.maxOutputTokens) : "авто" },
+      { label: "Режим агента", value: "cmd:/mode", hint: agentModeLabel(settings.mode) },
+      { label: "Провайдер модели", value: "cmd:/provider", hint: settings.activeProvider ?? settings.backend },
+      { label: "Протокол API", value: "cmd:/set protocol", searchText: "protocol", hint: normalizeProtocol(settings.protocol) },
+      { label: "Хранение ответа у провайдера", value: "cmd:/set store", searchText: "store", hint: settings.store === undefined ? "по умолчанию" : settings.store ? "включено" : "выключено" },
+      { label: "Базовый URL провайдера", value: "cmd:/set baseUrl", searchText: "baseUrl" },
+      { label: "Ключ API", value: "cmd:/set apiKey", searchText: "apiKey", hint: settings.apiKey ? "задан" : "не задан" },
+      { label: "User-Agent", value: "cmd:/set userAgent", searchText: "userAgent" },
+      { label: "Провайдер веб-поиска", value: "cmd:/search", hint: searchSettings().provider },
+      { label: "Подтверждения действий", value: "cmd:/confirm", hint: confirmations.mode },
     ];
     openMenu(new Menu("Settings", items));
   }
 
-  async function handleSettingsAction(value: string): Promise<void> {
-    if (value === "set:model") {
-      closeMenu();
-      void openModelMenu();
-      return;
+  function openSetValueMenu(key: string): void {
+    switch (key) {
+      case "model": void openModelMenu(); return;
+      case "reasoningEffort": return openEffortMenu();
+      case "icons": return openIconsMenu();
+      case "protocol": {
+        const protocols = ["auto", "chat-completions", "responses"] as const;
+        const menu = new Menu("Протокол API", protocols.map((protocol) => ({
+          label: protocol, value: `cmd:/set protocol ${protocol}`,
+        })), { searchPlaceholder: "Поиск протокола…" });
+        menu.sel = protocols.indexOf(normalizeProtocol(settings.protocol));
+        openMenu(menu);
+        return;
+      }
+      case "store": {
+        const menu = new Menu("Хранение ответа у провайдера", [
+          { label: "По умолчанию", value: "cmd:/set store auto", searchText: "auto" },
+          { label: "Сохранять", value: "cmd:/set store true", searchText: "true" },
+          { label: "Не сохранять", value: "cmd:/set store false", searchText: "false" },
+        ], { searchPlaceholder: "Поиск варианта…" });
+        menu.sel = settings.store === undefined ? 0 : settings.store ? 1 : 2;
+        openMenu(menu);
+        return;
+      }
+      case "contextTokens":
+      case "maxSteps":
+      case "maxOutputTokens": {
+        const current = settings[key];
+        const menu = new Menu(MANUAL_SETTINGS[key], [
+          { label: "Автоматически", value: `cmd:/set ${key} auto`, searchText: "auto" },
+          { label: "Ввести вручную…", value: `setinput:${key}`, hint: current ? String(current) : undefined },
+        ], { searchPlaceholder: "Поиск варианта…" });
+        menu.sel = current ? 1 : 0;
+        openMenu(menu);
+        return;
+      }
+      case "baseUrl":
+      case "apiKey":
+      case "userAgent":
+        requestSettingValue(key);
+        return;
+      default:
+        renderer.system(`Неизвестная настройка: ${key} (/set — список)`, "yellow");
     }
-    if (value === "set:reasoning") {
-      // Тот же смысл, что у /reasoning.
-      settings.reasoningExpanded = !settings.reasoningExpanded;
-      renderer.setReasoningExpanded(settings.reasoningExpanded);
-      persist();
-      renderer.system(settings.reasoningExpanded ? "(reasoning раскрывается)" : "(reasoning сворачивается)", "gray");
-      closeMenu();
-      return;
+  }
+
+  function validLimit(key: string, input: string): boolean {
+    if (key !== "maxSteps" && key !== "contextTokens" && key !== "maxOutputTokens") return true;
+    if (input.toLowerCase() === "auto") return true;
+    const value = Number(input);
+    const maxSteps = key === "maxSteps";
+    if (Number.isSafeInteger(value) && value > 0 && (!maxSteps || value <= 100)) return true;
+    renderer.system(`${MANUAL_SETTINGS[key]} · ${maxSteps ? "целое число от 1 до 100" : "целое число >0"}`, "yellow");
+    return false;
+  }
+
+  function requestSettingValue(key: ManualSetting): void {
+    requestInput(`${MANUAL_SETTINGS[key]} (Esc — отменить)`, (input) => {
+      if (!input || !validLimit(key, input)) return "retry";
+      queueMicrotask(() => void applySet(key, input));
+      return "done";
+    }, key === "apiKey");
+  }
+
+  function openReasoningMenu(includeSegments: boolean): void {
+    if (menuBlocked()) return;
+    const items: MenuItem[] = [
+      { label: "Сворачивать все сегменты", value: "cmd:/reasoning collapse", searchText: "collapse" },
+      { label: "Раскрывать все сегменты", value: "cmd:/reasoning expand", searchText: "expand" },
+    ];
+    if (includeSegments) {
+      renderer.reasoningSegments().forEach((expanded, i) => items.push({
+        label: `Сегмент #${i + 1}`, value: `cmd:/reasoning ${i + 1}`, hint: expanded ? "раскрыт" : "свёрнут",
+      }));
     }
-    if (value === "set:icons") {
-      openIconsMenu();
-      return;
-    }
-    if (value === "set:ctx") {
-      closeMenu();
-      requestInput("контекст в токенах (целое >0; пустое/Esc — отмена):", (text) => {
-        // N09: валидация до применения.
-        const n = Number(text);
-        if (!Number.isInteger(n) || n <= 0) {
-          renderer.system("контекст: целое число >0 (например 32768)", "yellow");
-          return "retry";
-        }
-        settings.contextTokens = n;
-        syncActiveProvider("contextTokens");
-        applySettingsToEnv(settings, env);
-        persist();
-        sessionAgent.opts.contextTokens = n;
-        renderer.updateMetrics(usageMetrics());
-        renderer.system(`(сохранено: контекст ${n} токенов)`, "gray");
-        warnModeBudget();
-        return "done";
-      });
-      return;
-    }
-    if (value === "set:steps") {
-      closeMenu();
-      requestInput("максимум шагов (целое 1–100; пустое/Esc — отмена):", (text) => {
-        const n = Number(text);
-        if (!Number.isInteger(n) || n < 1 || n > 100) {
-          renderer.system("максимум шагов: целое 1–100", "yellow");
-          return "retry";
-        }
-        settings.maxSteps = n;
-        persist();
-        sessionAgent.opts.maxSteps = n;
-        renderer.system(`(сохранено: максимум шагов ${n})`, "gray");
-        return "done";
-      });
-      return;
-    }
-    if (value === "set:mode") {
-      openModeMenu();
-    }
+    const menu = new Menu("Отображение reasoning", items, { searchPlaceholder: "Поиск варианта…" });
+    menu.sel = Number(settings.reasoningExpanded);
+    openMenu(menu);
+  }
+
+  function setReasoningExpanded(expanded: boolean): void {
+    settings.reasoningExpanded = expanded;
+    renderer.setReasoningExpanded(expanded);
+    persist();
+    renderer.system(expanded ? "(reasoning раскрывается)" : "(reasoning сворачивается)", "gray");
+  }
+
+  function openEffortMenu(): void {
+    if (menuBlocked()) return;
+    const active = settings.reasoningEffort || "none";
+    const menu = new Menu("Уровень reasoning", REASONING_EFFORTS.map((level) => ({
+      label: level,
+      value: `cmd:/effort ${level}`,
+      hint: level === active ? "сейчас" : undefined,
+    })), { searchPlaceholder: "Поиск уровня…" });
+    menu.sel = Math.max(0, REASONING_EFFORTS.findIndex((level) => level === active));
+    openMenu(menu);
   }
 
   function estimateModeInput(mode: AgentMode): number {
@@ -1912,8 +2485,9 @@ export async function startTui(io: TuiIo): Promise<void> {
     const menu = new Menu("Select mode", AGENT_MODES.map((mode) => ({
       label: agentModeLabel(mode),
       value: `mode:${mode}`,
-      hint: `~${estimateModeInput(mode)}`,
-    })), { search: false, accent: "mode", hintColumn: 36 });
+      hint: `~${estimateModeInput(mode)}${mode === settings.mode ? " · сейчас" : ""}`,
+      searchText: mode,
+    })), { searchPlaceholder: "Search modes…", accent: "mode", hintColumn: 36 });
     menu.sel = AGENT_MODES.indexOf(settings.mode);
     openMenu(menu);
   }
@@ -1922,7 +2496,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (menuBlocked()) return;
     const selected = parseAgentMode(value);
     if (!selected) {
-      renderer.system("режим: minimal | normal | high", "yellow");
+      renderer.system(`режим: ${AGENT_MODES.join(" | ")}`, "yellow");
       return;
     }
     if (selected === settings.mode) return;

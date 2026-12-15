@@ -94,7 +94,8 @@ export function initialState(history: string[] = []): EditorState {
 function prevWordBoundary(s: string, col: number): number {
   let i = col;
   while (i > 0 && /\s/.test(s[i - 1])) i -= 1;
-  while (i > 0 && !/\s/.test(s[i - 1])) i -= 1;
+  if (i > 0 && s[i - 1] === "\0") return i - 1;
+  while (i > 0 && !/[\s\0]/.test(s[i - 1])) i -= 1;
   return i;
 }
 

@@ -10,6 +10,8 @@ import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, 
 import { homedir } from "node:os";
 import path from "node:path";
 import { DEFAULT_AGENT_MODE, parseAgentMode, type AgentMode } from "../agent/modes.ts";
+import type { SearchProvider } from "../tools/web.ts";
+import type { ConfirmMode, ToolRules } from "../confirm.ts";
 import { resolveIconMode } from "./glyphs.ts";
 
 /** Именованная запись провайдера (cfg.providers[name]). */
@@ -31,6 +33,9 @@ export interface ProviderConfig {
 
 export interface HarnessConfig {
   mode?: AgentMode;
+  confirmMode?: ConfirmMode;
+  confirmRules?: Partial<ToolRules>;
+  searchProvider?: SearchProvider;
   saveSessions?: boolean;
   /** llama.cpp | lmstudio | openai — выбор пользователя при первом запуске. */
   backend?: string;

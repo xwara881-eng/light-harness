@@ -26,9 +26,17 @@ import {
 } from "./editor.ts";
 import type { Screen } from "./screen.ts";
 import type { MenuResult } from "./menus.ts";
+import type { ImageAttachment } from "../types.ts";
+import { checkImages, IMAGE_BYTE_BUDGET } from "../images.ts";
+
+export interface ImagePrompt {
+  images: readonly ImageAttachment[];
+  display: string;
+}
 
 export interface ScreenInputOptions {
-  onSubmit: (text: string) => void;
+  onSubmit: (text: string, prompt?: ImagePrompt) => void;
+  canSubmit?: (text: string) => boolean;
   onCancel: () => void;
   onEof: () => void;
   onClear: () => void;
@@ -42,6 +50,11 @@ export interface ScreenInputOptions {
   onAgentMode?: () => void;
   onWorkspace?: () => void;
   onModels?: () => void;
+  onConfirmModes?: () => void;
+  onSearchProviders?: () => void;
+  onPasteImage?: (allowText: boolean) => void;
+  onPasteFiles?: (text: string) => boolean;
+  onImageMenu?: () => void;
   onResize?: () => void;
 }
 
@@ -55,6 +68,7 @@ export const SLASH_COMMANDS: readonly string[] = [
   "help",
   "clear",
   "reset",
+  "resume",
   "session",
   "sessions",
   "exit",
@@ -65,6 +79,10 @@ export const SLASH_COMMANDS: readonly string[] = [
   "status",
   "model",
   "mode",
+  "confirm",
+  "image",
+  "jobs",
+  "search",
   "workspace",
   "settings",
   "set",
@@ -78,6 +96,46 @@ interface Snapshot {
   lines: string[];
   row: number;
   col: number;
+  images: readonly ImageAttachment[];
+  histIdx: number;
+  draft: string;
+  draftImages: readonly ImageAttachment[];
+}
+
+// A NUL cannot be typed or pasted. Each one occupies a single editing position,
+// so arrows and deletion treat the entire badge as one character. Literal labels
+// such as "[Image 1]" in pasted text or history never become attachments.
+const IMAGE = "\0";
+
+function countImages(text: string): number {
+  return text.split(IMAGE).length - 1;
+}
+
+function imagesBeforeCursor(state: EditorState): number {
+  let count = 0;
+  for (let i = 0; i < state.row; i++) count += countImages(state.lines[i]!);
+  return count + countImages(state.lines[state.row]!.slice(0, state.col));
+}
+
+function displayDraft(state: EditorState) {
+  const spans: Map<number, number>[] = [];
+  let col = state.col, number = 0;
+  const lines = state.lines.map((line, row) => {
+    let extra = 0;
+    const widths = new Map<number, number>();
+    spans.push(widths);
+    return line.replaceAll(IMAGE, (_, at: number) => {
+      const label = `[Image ${++number}]`;
+      const prefix = at > 0 && !/[\s\0]/.test(line[at - 1]!) ? " " : "";
+      const suffix = /\s/.test(line[at + 1] ?? "") ? "" : " ";
+      widths.set(at + extra + prefix.length, label.length);
+      const replacement = prefix + label + suffix;
+      extra += replacement.length - 1;
+      if (row === state.row && at < state.col) col += replacement.length - 1;
+      return replacement;
+    });
+  });
+  return { lines, spans, col };
 }
 
 /**
@@ -241,6 +299,7 @@ class MouseFilter extends Transform {
 /** Клавиши, мутирующие содержимое (для Undo-снапшота). */
 function isMutating(key: KeyLike): boolean {
   if (isPrintableKey(key)) return true;
+  if (key.name === undefined && key.sequence && key.sequence >= " ") return true;
   switch (key.name) {
     case "space":
     case "backspace":
@@ -251,6 +310,7 @@ function isMutating(key: KeyLike): boolean {
       return Boolean(key.meta || key.ctrl); // Alt/Ctrl+Enter — новая строка
     case "u":
     case "k":
+    case "d":
     case "w":
       return Boolean(key.ctrl);
     default:
@@ -265,6 +325,9 @@ export class ScreenInput {
   private opts: ScreenInputOptions;
   private state: EditorState;
   private undoStack: Snapshot[] = [];
+  private images: readonly ImageAttachment[] = [];
+  private draftImages: readonly ImageAttachment[] = [];
+  private imageBytes = 0;
   private started = false;
   private frozen = false;
   private emptyEnter = false;
@@ -299,6 +362,91 @@ export class ScreenInput {
 
   get isFrozen(): boolean {
     return this.frozen;
+  }
+
+  get attachments(): readonly ImageAttachment[] {
+    return this.images;
+  }
+
+  insertImages(added: readonly ImageAttachment[]): void {
+    if (!added.length) return;
+    const index = imagesBeforeCursor(this.state);
+    const images = [...this.images.slice(0, index), ...added, ...this.images.slice(index)];
+    checkImages(images);
+    // Undo snapshots share the pixel data. Bound retention when large images are
+    // repeatedly deleted and replaced without submitting the draft.
+    this.imageBytes += added.reduce((sum, image) => sum + image.bytes, 0);
+    if (this.imageBytes > IMAGE_BYTE_BUDGET) {
+      this.undoStack = [];
+      this.imageBytes = images.reduce((sum, image) => sum + image.bytes, 0);
+    }
+    this.pushUndo();
+    this.images = images;
+    insertTextAtCursor(this.state, IMAGE.repeat(added.length));
+    this.sync();
+  }
+
+  /** A Windows clipboard read can finish after the user has typed the next few characters. */
+  pasteTarget(): (add: () => void) => void {
+    const state = this.state;
+    const { row, col, histIdx } = state;
+    const line = state.lines[row]!;
+    return (add) => {
+      if (this.state !== state || state.histIdx !== histIdx) return;
+      const current = state.lines[row]!;
+      const typed = state.col - col;
+      // Reinsert before newly typed text only when the original surroundings still match.
+      if (state.row !== row || typed <= 0 || current.slice(0, col) + current.slice(state.col) !== line) {
+        add();
+        return;
+      }
+      state.col = col;
+      try {
+        add();
+      } finally {
+        state.col += typed;
+        this.sync();
+      }
+    };
+  }
+
+  clearImages(): void {
+    if (this.images.length) {
+      this.state.col -= countImages(this.state.lines[this.state.row]!.slice(0, this.state.col));
+      this.state.lines = this.state.lines.map((line) => line.replaceAll(IMAGE, ""));
+    }
+    this.state.draft = this.state.draft.replaceAll(IMAGE, "");
+    this.images = this.draftImages = [];
+    this.imageBytes = 0;
+    this.undoStack = [];
+    this.sync();
+  }
+
+  /** Keep normal editing state separate from a modal path/setting prompt. */
+  suspendDraft(): () => void {
+    const state = this.state, undo = this.undoStack, images = this.images, draft = this.draftImages, bytes = this.imageBytes;
+    this.setValue("");
+    return () => {
+      this.state = state;
+      this.undoStack = undo;
+      this.images = images;
+      this.draftImages = draft;
+      this.imageBytes = bytes;
+      this.sync();
+    };
+  }
+
+  insertPaste(text: string): void {
+    if (!text) return;
+    if (!this.wizardMode && !this.masked && !this.emptyEnter && !this.screen.commandPrompt
+      && !this.state.lines[0]?.replaceAll(IMAGE, "").trimStart().startsWith("/") && this.opts.onPasteFiles?.(text)) return;
+    this.insertDraftText(text);
+  }
+
+  insertDraftText(text: string): void {
+    this.pushUndo();
+    insertTextAtCursor(this.state, text.replaceAll(IMAGE, ""));
+    this.sync();
   }
 
   start(): void {
@@ -348,7 +496,9 @@ export class ScreenInput {
   /** Перенести состояние ввода в screen и перерисовать кадр. */
   private sync(): void {
     if (this.frozen) return;
-    this.screen.inputLines = this.state.lines.map((l) =>
+    const draft = this.images.length && !this.masked ? displayDraft(this.state) : undefined;
+    this.screen.inputImages = draft?.spans;
+    this.screen.inputLines = draft?.lines ?? this.state.lines.map((l) =>
       this.masked ? "*".repeat(l.length) : l,
     );
     // Плейсхолдер пустого ввода (PDF стр. 02): только в «чатовом» режиме.
@@ -359,7 +509,7 @@ export class ScreenInput {
         : "";
     // Slash-подсказка (этап 5 final п.6): совпадения команд под вводом.
     this.screen.inputHint = this.slashHint();
-    this.updateCursor();
+    this.updateCursor(draft?.col ?? this.state.col);
     this.screen.render();
   }
 
@@ -412,10 +562,10 @@ export class ScreenInput {
   }
 
   /** Позиция аппаратного курсора: единый layout экрана (п.4 ревью). */
-  private updateCursor(): void {
+  private updateCursor(col: number): void {
     this.screen.inputCursor = {
       line: this.state.row,
-      col: this.state.col,
+      col,
       masked: this.masked,
     };
   }
@@ -425,6 +575,10 @@ export class ScreenInput {
       lines: [...this.state.lines],
       row: this.state.row,
       col: this.state.col,
+      images: this.images,
+      histIdx: this.state.histIdx,
+      draft: this.state.draft,
+      draftImages: this.draftImages,
     });
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
   }
@@ -435,6 +589,10 @@ export class ScreenInput {
     this.state.lines = snap.lines;
     this.state.row = snap.row;
     this.state.col = snap.col;
+    this.images = snap.images;
+    this.state.histIdx = snap.histIdx;
+    this.state.draft = snap.draft;
+    this.draftImages = snap.draftImages;
     this.sync();
   }
 
@@ -444,6 +602,7 @@ export class ScreenInput {
     // Колесо мыши (SGR 1006) через MouseFilter; ветка оставлена как защита
     // для синтезированных событий (реальный поток фильтруется до keypress).
     const seq = key.sequence ?? "";
+    if (this.emptyEnter && key.ctrl && (key.name === "p" || key.name === "l")) return;
     if (seq.startsWith("\x1b[<")) {
       const m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(seq);
       if (m) {
@@ -530,11 +689,7 @@ export class ScreenInput {
       const text = this.pasteBuf?.join("") ?? "";
       this.pasteBuf = null;
       this.pasteCR = false;
-      if (text) {
-        this.pushUndo();
-        insertTextAtCursor(this.state, text);
-        this.sync();
-      }
+      this.insertPaste(text);
       return;
     }
     if (this.pasteBuf !== null) {
@@ -564,6 +719,14 @@ export class ScreenInput {
     const empty = this.state.lines.length === 1 && this.state.lines[0] === "";
     const dialogInput = this.wizardMode || this.emptyEnter || this.screen.commandPrompt !== null;
     const shortcuts = !this.masked && !dialogInput;
+    if (shortcuts && (key.ctrl || key.meta) && key.name === "v" && this.opts.onPasteImage) {
+      this.opts.onPasteImage(Boolean(key.ctrl));
+      return;
+    }
+    if (shortcuts && key.meta && key.name === "i" && this.opts.onImageMenu) {
+      this.opts.onImageMenu();
+      return;
+    }
     if (shortcuts && empty && key.ctrl && key.name === "w" && this.opts.onWorkspace) {
       this.opts.onWorkspace();
       return;
@@ -572,16 +735,38 @@ export class ScreenInput {
       this.opts.onModels();
       return;
     }
+    if (shortcuts && key.meta && key.name === "c" && this.opts.onConfirmModes) {
+      this.opts.onConfirmModes();
+      return;
+    }
+    if (shortcuts && key.meta && key.name === "s" && this.opts.onSearchProviders) {
+      this.opts.onSearchProviders();
+      return;
+    }
     if (key.name === "tab") {
-      if (shortcuts && (key.shift || empty)) this.opts.onAgentMode?.();
-      else this.completeSlash();
+      if (shortcuts) {
+        if (!key.shift && this.state.lines[0]?.startsWith("/")) this.completeSlash();
+        else this.opts.onAgentMode?.();
+      }
       return;
     }
 
     // Заморозка (стриминг): состояние может меняться (как в LineEditor), но
     // на экран не пишем — иначе ввод слился бы с потоком ответа.
-    if (isMutating(key)) this.pushUndo();
+    const editing = isMutating(key);
+    if (editing) this.pushUndo();
+    const histIdx = this.state.histIdx;
     let action = applyKey(this.state, key);
+    if (histIdx !== this.state.histIdx) {
+      if (histIdx === -1) this.draftImages = this.images;
+      this.images = this.state.histIdx === -1 ? this.draftImages : [];
+    } else if (editing && this.images.length && (key.ctrl || key.name === "delete" || key.name === "backspace")) {
+      const removed = this.images.length - countImages(this.state.lines.join(""));
+      if (removed > 0) {
+        const at = imagesBeforeCursor(this.state);
+        this.images = [...this.images.slice(0, at), ...this.images.slice(at + removed)];
+      }
+    }
 
     if (action.type === "none" && dialogInput && (key.name === "escape" || key.name === "esc")) {
       this.opts.onCancel?.();
@@ -599,12 +784,22 @@ export class ScreenInput {
 
     switch (action.type) {
       case "submit": {
+        let text = action.text.replace(/\0+/g, " ");
+        if (!dialogInput && this.opts.canSubmit?.(text) === false) return;
+        const prompt = this.images.length ? { images: this.images, display: displayDraft(this.state).lines.join("\n").trim() } : undefined;
+        if (prompt && !text.trimStart().startsWith("/")) {
+          // Preserve the association of interleaved captions with their pictures.
+          const sections = action.text.split(IMAGE).map((part) => part.trim());
+          if (sections.slice(1, -1).some(Boolean) || (sections[0] && sections.at(-1))) text = prompt.display;
+        }
         this.state = initialState(this.state.history);
+        this.images = this.draftImages = [];
+        this.imageBytes = 0;
         this.undoStack = [];
         // Сразу показать очищенное поле до того, как обработчик начнёт
         // добавлять блок запроса и стримить ответ.
         this.sync();
-        this.opts.onSubmit(action.text);
+        this.opts.onSubmit(text, prompt);
         break;
       }
       case "cancel":
@@ -627,6 +822,8 @@ export class ScreenInput {
 
   setValue(text: string): void {
     this.state = initialState(this.state.history);
+    this.images = this.draftImages = [];
+    this.imageBytes = 0;
     this.state.lines = text ? text.split("\n") : [""];
     this.state.row = this.state.lines.length - 1;
     this.state.col = this.state.lines[this.state.row].length;
