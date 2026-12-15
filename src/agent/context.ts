@@ -14,6 +14,7 @@
 // assistant.tool_calls ↔ tool не нарушается.
 
 import type { ChatMessage } from "../types.ts";
+import { withoutImages } from "../images.ts";
 import type { TokenCounter } from "./tokens.ts";
 
 /** Накладные токены на сообщение (role-специальные токены, пример чат-шаблона). */
@@ -107,6 +108,8 @@ export async function compactHistory(
     let total = 0;
     for (const m of msgs) {
       total += (await counter.count(serializeMessage(m))) + ROLE_OVERHEAD_TOKENS;
+      // Vision tokenization depends on the model. Never tokenize the base64 as text.
+      for (const image of m.images ?? []) total += image.estimatedTokens ?? 1024;
     }
     return total;
   };
@@ -114,6 +117,15 @@ export async function compactHistory(
   let msgs = history;
   let total = await countAll(msgs);
   if (total <= usable) return msgs; // влезает — не трогаем (макс. переиспользование KV-кеша)
+
+  const current = msgs.findLastIndex((message) => message.role === "user");
+  for (let i = 0; i < current && total > usable; i++) {
+    if (!msgs[i]!.images?.length) continue;
+    msgs = [...msgs];
+    msgs[i] = withoutImages(msgs[i]!);
+    total = await countAll(msgs);
+  }
+  if (total <= usable) return msgs;
 
   // Фаза 1: сокращаем старые результаты инструментов. Последние два оставляем
   // нетронутыми — они нужны модели для текущего шага.
