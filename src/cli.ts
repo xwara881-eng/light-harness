@@ -20,12 +20,17 @@ import readline from "node:readline";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { Agent } from "./agent/loop.ts";
+import { clipboardImages, ImageQueue } from "./images.ts";
 import type { AgentEvent } from "./agent/loop.ts";
-import { builtinTools } from "./tools/registry.ts";
+import { AGENT_MODES, agentModeLabel, parseAgentMode } from "./agent/modes.ts";
+import { modeTools } from "./tools/registry.ts";
+import { createWebSearchTool, parseSearchProvider, resolveWebSearchSettings, SEARCH_PROVIDERS, webSearchStatus, type SearchProvider } from "./tools/web.ts";
 import { resolveProviderFromEnv } from "./llm/resolve.ts";
-import { parseConfirmAnswer } from "./confirm.ts";
+import { changeConfirmPolicy, CONFIRM_HELP, confirmationGate, confirmStatus, describeCall, parseConfirmAnswer, resolveConfirmPolicy } from "./confirm.ts";
+import { redactSessionText } from "./ui/sessions.ts";
 import { loadConfig, resolveSettings, applySettingsToEnv } from "./ui/config.ts";
 import { sanitizeExternal } from "./ui/style.ts";
+import { Jobs } from "./ui/jobs.ts";
 import { VERSION } from "./version.ts";
 
 function truncate(s: string, n: number): string {
@@ -222,32 +227,34 @@ async function main(): Promise<void> {
     return;
   }
 
-  const tools = builtinTools();
   // Plain и TUI используют один конфиг версии 1.0 (env приоритетнее),
   // иначе пользователь, настроивший /model в TUI, получал дефолты в CLI.
-  const settings = resolveSettings(loadConfig());
+  const config = loadConfig();
+  const settings = resolveSettings(config);
+  let searchOverride: SearchProvider | undefined;
+  const searchSettings = () => resolveWebSearchSettings(process.env, config.searchProvider, searchOverride);
+  const webTool = createWebSearchTool({}, searchSettings);
+  let confirmations = resolveConfirmPolicy(config, process.env);
   applySettingsToEnv(settings, process.env);
   const { provider, counter, note, contextTokens, generationReserve } = await resolveProviderFromEnv();
   const maxSteps = settings.maxSteps;
 
-  console.log(`light-harness v${VERSION} — ${sanitizeExternal(note)}`);
-  console.log(`инструменты: ${tools.map((t) => t.spec.name).join(", ")}`);
-  console.log("команды: /reset /tools /exit  (Ctrl+C — прервать ответ)\n");
-
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const printer = createPrinter();
+  const images = new ImageQueue();
+  const jobs = new Jobs();
+  rl.once("close", () => { void jobs.close(); });
   let controller: AbortController | null = null;
   let busy = false;
 
-  process.on(
-    "SIGINT",
-    createSigintHandler({
-      isBusy: () => busy,
-      getController: () => controller,
-      close: () => rl.close(),
-      exit: (code) => process.exit(code),
-    }),
-  );
+  const interrupt = createSigintHandler({
+    isBusy: () => busy,
+    getController: () => controller,
+    close: () => rl.close(),
+    exit: (code) => { process.exitCode = code; },
+  });
+  process.on("SIGINT", interrupt);
+  rl.on("SIGINT", interrupt);
 
   const prompt = () => {
     // Пайп-stdin завершается после последней строки: на закрытом
@@ -256,37 +263,104 @@ async function main(): Promise<void> {
     rl.question("ты > ", onLine);
   };
 
+  let interrupted: { text: string; events: AgentEvent[] } | undefined;
   async function onLine(line: string): Promise<void> {
-    const text = line.trim();
+    let text = line.trim();
     if (!text) return prompt();
     if (text === "/exit" || text === "/quit") {
       rl.close();
       return;
     }
     if (text === "/reset") {
+      interrupted = undefined;
       console.log("(история обнуляется на следующем запросе)");
+      images.take();
       sessionAgent.reset();
       return prompt();
     }
     if (text === "/tools") {
-      for (const t of tools) console.log(`- ${t.spec.name}: ${t.spec.description}`);
+      for (const t of sessionAgent.availableTools) console.log(`- ${t.spec.name}: ${t.spec.description}`);
+      return prompt();
+    }
+    if (/^\/mode(?:\s|$)/.test(text)) {
+      const mode = parseAgentMode(text.slice("/mode".length));
+      if (mode) {
+        sessionAgent.setMode(mode);
+        sessionAgent.tools = modeTools(mode, webTool);
+      }
+      console.log(mode ? agentModeLabel(mode) : `${agentModeLabel(sessionAgent.opts.mode ?? settings.mode)} · ${AGENT_MODES.join(" | ")}`);
+      return prompt();
+    }
+    if (/^\/confirm(?:\s|$)/.test(text)) {
+      const args = text.split(/\s+/).slice(1);
+      if (!args.length || args[0] === "status") {
+        console.log(confirmStatus(confirmations));
+        if (!args.length) console.log(CONFIRM_HELP);
+      } else {
+        const next = changeConfirmPolicy(confirmations, args);
+        if (next) confirmations = next;
+        console.log(next ? confirmStatus(next) : CONFIRM_HELP);
+      }
+      return prompt();
+    }
+    if (/^\/search(?:\s|$)/.test(text)) {
+      const value = text.slice("/search".length).trim();
+      const provider = parseSearchProvider(value);
+      if (provider) searchOverride = provider;
+      console.log(value && !provider ? `Использование · /search ${SEARCH_PROVIDERS.join(" | ")}` : webSearchStatus(searchSettings()));
+      return prompt();
+    }
+    if (/^\/jobs(?:\s|$)/.test(text)) {
+      console.log(jobs.command(text.slice("/jobs".length).trimStart(), process.cwd()));
       return prompt();
     }
 
+    if (/^\/image(?:\s|$)/.test(text)) {
+      const args = text.slice("/image".length).trim();
+      try {
+        if (args === "paste") {
+          images.add(...await clipboardImages(process.cwd()));
+          console.log(sanitizeExternal(images.label));
+          return prompt();
+        }
+        const result = images.command(args, process.cwd());
+        if (result.notice) console.log(sanitizeExternal(result.notice));
+        if (!result.question) return prompt();
+        text = result.question;
+      } catch (error) {
+        console.log(`[ошибка] ${sanitizeExternal(error instanceof Error ? error.message : String(error))}`);
+        return prompt();
+      }
+    }
+    const resume = text === "/resume";
+    if (resume && !interrupted) {
+      console.log("Нет прерванной текстовой задачи для продолжения");
+      return prompt();
+    }
+    const checkpoint = resume ? interrupted!.events.slice() : [];
+    if (resume) text = interrupted!.text;
+    const attachments = resume ? [] : images.take();
+    interrupted = attachments.length ? undefined : { text, events: checkpoint.slice() };
     busy = true;
     controller = new AbortController();
     const agent = sessionAgent;
     agent.opts.signal = controller.signal;
     printer.resetSend();
     try {
-      const answer = await agent.send(text);
+      const before = agent.history.slice();
+      const answer = await agent.send(text, attachments, checkpoint).catch(error => {
+        agent.history = before;
+        throw error;
+      });
+      if (!answer.startsWith("[harness]")) interrupted = undefined;
+      else agent.history = before;
       printer.flush();
       // Ответ, который уже прозвучал стримингом, повторно не печатаем.
       // Служебные сообщения агента (не стримились) — печатаем обязательно.
       if (answer && answer !== printer.streamedText()) {
         const streamed = printer.streamedText();
         if (streamed && !streamed.endsWith("\n")) process.stdout.write("\n");
-        const safeAnswer = sanitizeExternal(answer);
+        const safeAnswer = sanitizeExternal(answer.startsWith(streamed) ? answer.slice(streamed.length) : answer);
         process.stdout.write(safeAnswer.endsWith("\n") ? safeAnswer : safeAnswer + "\n");
       } else if (answer && !answer.endsWith("\n")) {
         process.stdout.write("\n");
@@ -305,19 +379,31 @@ async function main(): Promise<void> {
   }
 
   // Один агент на сессию: общая история, события печатаются в терминал.
-  // Подтверждение действий отключено по решению владельца (12.12.2026):
-  // рабочая папка — доверенная зона; createConfirmGate остаётся экспортом
-  // (опциональный гейт для сторонней интеграции).
-  const sessionAgent = new Agent(provider, tools, {
+  const secrets = [settings.apiKey, process.env.BRAVE_SEARCH_API_KEY].filter((key): key is string => !!key);
+  const sessionAgent = new Agent(provider, modeTools(settings.mode, webTool), {
     mode: settings.mode,
     maxSteps,
     contextTokens,
     generationReserve,
     tokenCounter: counter,
     cwd: process.cwd(),
-    onEvent: printer.printEvent,
+    confirm: confirmationGate(() => confirmations, (name, args) => {
+      if (rl.closed) {
+        console.log(`Подтверждение ${name} недоступно — ввод закрыт. Вызов отклонён.`);
+        return Promise.resolve(false);
+      }
+      return askPlain(rl, controller, name, redactSessionText(describeCall(name, args), secrets));
+    }),
+    onEvent: (event) => {
+      if (event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_parse_error") interrupted?.events.push(event);
+      printer.printEvent(event.type === "tool_call" ? { ...event, arguments: redactSessionText(event.arguments, secrets) } : event);
+    },
   });
 
+  console.log(`light-harness v${VERSION} — ${sanitizeExternal(note)}`);
+  console.log(`инструменты: ${sessionAgent.availableTools.map((t) => t.spec.name).join(", ")}`);
+  console.log(`подтверждения: ${confirmations.mode} · /confirm`);
+  console.log("команды: /mode /image /search /jobs /reset /resume /tools /exit  (Ctrl+C — прервать ответ)\n");
   prompt();
 }
 
@@ -331,45 +417,33 @@ export function createConfirmGate(
   rl: readline.Interface,
   getController: () => AbortController | null,
 ): (name: string, argsText: string) => Promise<boolean> {
-  return (name, argsText) =>
-    new Promise((resolve) => {
-      if (name !== "run_shell") {
-        resolve(true);
+  return (name, argsText) => name === "run_shell"
+    ? askPlain(rl, getController(), name, describeCall(name, argsText)) : Promise.resolve(true);
+}
+
+function askPlain(rl: readline.Interface, controller: AbortController | null, name: string, description: string): Promise<boolean> {
+  if (rl.closed || controller?.signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const finish = (allowed: boolean): void => {
+      rl.off("line", onAnswer);
+      rl.off("close", onAbort);
+      controller?.signal.removeEventListener("abort", onAbort);
+      resolve(allowed);
+    };
+    const onAbort = () => finish(false);
+    const onAnswer = (answer: string): void => {
+      const decision = parseConfirmAnswer(answer);
+      if (decision === "unknown") {
+        process.stdout.write("неизвестный ответ — y/yes, n/no или пустая строка: ");
         return;
       }
-      const controller = getController();
-      if (controller?.signal.aborted) {
-        resolve(false);
-        return;
-      }
-      let settled = false;
-      const onAnswer = (answer: string): void => {
-        const decision = parseConfirmAnswer(answer);
-        if (decision === "unknown") {
-          // Неизвестный ввод — повтор вопроса; команда не выполняется.
-          process.stdout.write("неизвестный ответ — y/yes, n/no или пустая строка: ");
-          rl.once("line", onAnswer);
-          return;
-        }
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(decision === "allow");
-      };
-      const onAbort = (): void => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(false);
-      };
-      const cleanup = (): void => {
-        rl.off("line", onAnswer);
-        controller?.signal.removeEventListener("abort", onAbort);
-      };
-      process.stdout.write(`выполнить? ${argsText} [y/N/да/нет] `);
-      rl.once("line", onAnswer);
-      controller?.signal.addEventListener("abort", onAbort, { once: true });
-    });
+      finish(decision === "allow");
+    };
+    rl.on("line", onAnswer);
+    rl.once("close", onAbort);
+    controller?.signal.addEventListener("abort", onAbort, { once: true });
+    process.stdout.write(`\n${sanitizeExternal(name)} · ${sanitizeExternal(process.cwd())}\n${sanitizeExternal(description)}\nвыполнить? [y/N/да/нет] `);
+  });
 }
 
 /**

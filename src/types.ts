@@ -13,9 +13,18 @@ export interface ToolCall {
   arguments: unknown;
 }
 
+export interface ImageAttachment {
+  name: string;
+  dataUrl: string;
+  bytes: number;
+  estimatedTokens?: number;
+}
+
 export interface ChatMessage {
   role: Role;
   content: string | null;
+  /** Только в памяти открытого чата. В запрос попадают только данные изображения. */
+  images?: readonly ImageAttachment[];
   /** Только у assistant-сообщений с вызовами инструментов. */
   tool_calls?: ToolCall[];
   /** Только у tool-сообщений. */
@@ -30,11 +39,20 @@ export interface ToolSpec {
   parameters: Record<string, unknown>;
 }
 
+export interface SearchFreshness {
+  today: string;
+  since: string;
+  newestFirst?: boolean;
+  catalog?: { ceiling: number; denseOnly: boolean };
+}
+
 export interface ToolContext {
   /** Корень рабочей области; все файловые инструменты confined в него. */
   cwd: string;
   /** Сигнал отмены: инструменты обязаны его уважать (run_shell убивает процесс). */
   signal?: AbortSignal;
+  searchFreshness?: SearchFreshness;
+  onShellExit?: (code: number | null) => void;
 }
 
 export interface Tool {
@@ -62,6 +80,7 @@ export interface ProviderResponse {
 
 export interface ChatOptions {
   signal?: AbortSignal;
+  toolChoice?: "required";
   /** Вызывается на каждый дельта-текст при стриминге. */
   onText?: (delta: string) => void;
 }
