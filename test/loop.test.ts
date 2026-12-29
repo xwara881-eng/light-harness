@@ -739,3 +739,61 @@ test("no-tools synthesis cannot execute tools offered by the model", async () =>
   assert.equal(provider.calls,2);
   assert.equal(existsSync(path.join(cwd,"unexpected")),false);
 });
+
+test("denied identical parsed calls are not re-confirmed in a turn; next turn may ask again", async () => {
+  let requested = 0, ran = 0, read = 0;
+  const shell:Tool = {
+    spec:{name:"run_shell",description:"fixture",parameters:{}},
+    async execute(){ran++;return "shell result";},
+  };
+  const lookup:Tool = {
+    spec:{name:"read_file",description:"fixture",parameters:{}},
+    async execute(){read++;return "read result";},
+  };
+  const provider=createMockProvider([
+    toolCallResponse("run_shell",{command:"echo fixture",extra:"same"},"denied-1"),
+    toolCallResponse("run_shell",'{"extra":"same","command":"echo fixture"}',"denied-2"),
+    toolCallResponse("run_shell",{command:"echo fixture",extra:"same"},"denied-3"),
+    toolCallResponse("read_file",{path:"fixture"},"read-1"),
+    textResponse("done"),
+    toolCallResponse("run_shell",{command:"echo fixture",extra:"same"},"next-1"),
+    textResponse("next"),
+  ]);
+  const agent=new Agent(provider,[shell,lookup],{
+    confirm:async name=>{
+      if(name!=="run_shell") return true;
+      requested++;
+      return requested===2;
+    },
+  });
+  assert.equal(await agent.send("first"),"done");
+  assert.equal(requested,1,"same denied call must not re-prompt");
+  assert.equal(ran,0,"refused operation must not execute");
+  assert.equal(read,1,"different tools must still work");
+  const results=agent.history.filter(m=>m.role==="tool");
+  assert.match(results[1]?.content??"",/ранее отклонён/i);
+  assert.match(results[2]?.content??"",/ранее отклонён/i);
+  assert.equal(await agent.send("explicit next request"),"next");
+  assert.equal(requested,2,"new user turn needs fresh confirmation");
+  assert.equal(ran,1);
+});
+
+test("denial of one shell command is not permission or refusal for a different command", async () => {
+  const prompts:string[]=[];
+  const executed:string[]=[];
+  const shell:Tool={spec:{name:"run_shell",description:"fixture",parameters:{}},async execute(args){
+    executed.push(String(args.command));return "ok";
+  }};
+  const provider=createMockProvider([
+    toolCallResponse("run_shell",{command:"a"},"a1"),
+    toolCallResponse("run_shell",{command:"b"},"b1"),
+    toolCallResponse("run_shell",{command:"a"},"a2"),
+    textResponse("done"),
+  ]);
+  const agent=new Agent(provider,[shell],{confirm:async (_name,args)=>{
+    const cmd=(JSON.parse(args) as {command:string}).command; prompts.push(cmd); return cmd==="b";
+  }});
+  assert.equal(await agent.send("task"),"done");
+  assert.deepEqual(prompts,["a","b"]);
+  assert.deepEqual(executed,["b"]);
+});

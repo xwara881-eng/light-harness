@@ -145,6 +145,7 @@ export class Agent {
     };
     const pending: ChatMessage = { role: "user", content: userText };
     const mutations = new Map<string, string>();
+    const refused = new Set<string>();
 
     const maxSteps = this.opts.maxSteps ?? DEFAULT_MAX_STEPS;
     const timeoutMs = this.opts.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
@@ -397,6 +398,17 @@ export class Agent {
           const mutating = ["write_file", "edit_file", "run_shell"].includes(
             call.name,
           );
+          // An explicit refusal belongs to this user turn. Reordered JSON
+          // keys or a repaired equivalent call do not grant new approval.
+          // A new send() starts a new decision scope; distinct calls work.
+          if (refused.has(key)) {
+            pushResult(
+              call,
+              false,
+              `Вызов ранее отклонён пользователем: ${call.name}. Повтор не выполняется и не запрашивает подтверждение в этой задаче. Выбери другой разрешённый подход.`,
+            );
+            continue;
+          }
           const previous = mutations.get(key);
           if (previous !== undefined) {
             pushResult(
@@ -432,6 +444,7 @@ export class Agent {
             (await this.opts.confirm(call.name, argsText));
           this.checkAbort();
           if (!allowed) {
+            refused.add(key);
             ok = false;
             result = `Вызов отменён пользователем: ${call.name}. Не выполняй эту команду без явного запроса.`;
           } else if (!tool) {

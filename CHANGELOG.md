@@ -9,6 +9,7 @@
 - Normalize tool IDs reused across completions. Refuse filtered, incomplete or missing tool calls, and report absent/truncated final text; retry a valid empty response once with tools disabled.
 - Close interrupted turns and preserve a budgeted assistant boundary during compaction.
 - Graceful SIGTERM cancellation for CLI/TUI and external SIGINT cleanup in TUI; preserve success exit after interactive Ctrl+C recovery.
+- Suppress identical refused actions for the current user turn without re-prompting; distinct actions and fresh requests retain normal confirmation.
 - Maintain five tools, settings path, zero dependencies and native TypeScript.
 
 ## 1.0.4 - 2026-12-13
