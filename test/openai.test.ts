@@ -632,3 +632,28 @@ test("Chat Completions: реальный локальный сервер — н�
     server.close();
   }
 });
+
+test("valid terminal empty assistant JSON is distinguishable from corrupt messages", async () => {
+  const stub=stubFetch(()=>jsonResponse({choices:[{message:{role:"assistant",content:null},finish_reason:"stop"}]}));
+  try {
+    const p=createOpenAICompatProvider({baseUrl:"http://127.0.0.1:1",model:"m",stream:false});
+    const result=await p.chat(MESSAGES,TOOLS);
+    assert.equal(result.content,null);
+    assert.equal(result.finishReason,"stop");
+  } finally {stub.restore();}
+});
+
+test("valid terminal empty SSE assistant is distinguishable from bare DONE", async () => {
+  const stub=stubFetch(()=>sseResponse(['data: {"choices":[{"delta":{"role":"assistant"},"finish_reason":null}]}\n\n','data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n']));
+  try {
+    const p=createOpenAICompatProvider({baseUrl:"http://127.0.0.1:1",model:"m"});
+    const result=await p.chat(MESSAGES,TOOLS);
+    assert.equal(result.content,null);
+    assert.equal(result.finishReason,"stop");
+  } finally {stub.restore();}
+  const bare=stubFetch(()=>sseResponse(["data: [DONE]\n\n"]));
+  try {
+    const p=createOpenAICompatProvider({baseUrl:"http://127.0.0.1:1",model:"m"});
+    await assert.rejects(()=>p.chat(MESSAGES,TOOLS),/Пустой поток/);
+  } finally {bare.restore();}
+});

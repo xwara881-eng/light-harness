@@ -565,3 +565,12 @@ test("editor: resize перерисовывает блок с новой гео�
   );
   ed.stop();
 });
+
+test("settings propagation preserves explicit disabled context separately from auto", async () => {
+  const {applySettingsToEnv}=await import("../src/ui/config.ts");
+  const runtime:Record<string,string|undefined>={HARNESS_CTX:"0"};
+  applySettingsToEnv(resolveSettings({contextTokens:8192},runtime),runtime);
+  assert.equal(runtime.HARNESS_CTX,"0");
+  applySettingsToEnv(resolveSettings({},{}),runtime);
+  assert.equal(runtime.HARNESS_CTX,undefined);
+});

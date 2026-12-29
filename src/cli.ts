@@ -63,6 +63,15 @@ export function createPrinter(): {
   let lineStart = true;
   /** Внутри служебной TOOL:-строки: содержимое подавляется до \n. */
   let suppressLine = false;
+  let fence = "";
+  const advanceFence = (line: string): void => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = "";
+    } else if (marker) {
+      fence = marker;
+    }
+  };
   /** Последний write — фрагмент без перевода строки. */
   let tailOpen = false;
 
@@ -76,6 +85,7 @@ export function createPrinter(): {
       return;
     }
     if (streamBuf) {
+      if (lineStart) advanceFence(streamBuf);
       process.stdout.write(
         streamBuf.endsWith("\n") ? streamBuf : streamBuf + "\n",
       );
@@ -115,13 +125,25 @@ export function createPrinter(): {
         lineStart = true;
         continue;
       }
-      // Начало строки: возможен маркер TOOL:.
-      if (streamBuf.startsWith("TOOL:")) {
+      // Fence markers can span network chunks. Buffer only their possible
+      // prefixes (and marker lines); ordinary text is still printed immediately.
+      const nl = streamBuf.indexOf("\n");
+      const firstLine = nl < 0 ? streamBuf : streamBuf.slice(0, nl);
+      const possibleFence = /^[ \t]*(?:`*|~*)$/.test(firstLine) ||
+        /^[ \t]*(?:`{3,}|~{3,})/.test(firstLine);
+      if (possibleFence) {
+        if (nl < 0) break;
+        advanceFence(firstLine);
+        out += streamBuf.slice(0, nl + 1);
+        streamBuf = streamBuf.slice(nl + 1);
+        continue;
+      }
+      // Начало строки: возможен маркер TOOL:, только вне Markdown.
+      if (!fence && streamBuf.startsWith("TOOL:")) {
         suppressLine = true;
         continue; // строка удержана в streamBuf до \n
       }
-      if (streamBuf.length < 5 && "TOOL:".startsWith(streamBuf)) break; // «T»…«TOOL» — держим
-      const nl = streamBuf.indexOf("\n");
+      if (!fence && streamBuf.length < 5 && "TOOL:".startsWith(streamBuf)) break; // «T»…«TOOL» — держим
       if (nl < 0) {
         out += streamBuf; // настоящая дельта-печать (L09)
         streamBuf = "";
@@ -149,6 +171,7 @@ export function createPrinter(): {
     if (e.type === "tool_call" || e.type === "tool_result") {
       // Промежуточный текст отработал: следующий сегмент — новый ответ.
       streamedSegment = "";
+      fence = "";
     }
     if (e.type === "tool_call")
       process.stdout.write(
@@ -195,6 +218,7 @@ export function createPrinter(): {
       streamedSegment = "";
       lineStart = true;
       suppressLine = false;
+      fence = "";
       tailOpen = false;
     },
     streamedText: () => streamedSegment,
@@ -261,7 +285,7 @@ async function main(): Promise<void> {
     await resolveProviderFromEnv(runtime);
   const maxSteps = settings.maxSteps;
 
-  console.log(`Light Harness Legacy v1.0.4 - ${external(note)}`);
+  console.log(`Light Harness Legacy v1.0.5 - ${external(note)}`);
   console.log(`инструменты: ${tools.map((t) => t.spec.name).join(", ")}`);
   console.log("команды: /reset /tools /exit  (Ctrl+C — прервать ответ)\n");
 
@@ -272,6 +296,7 @@ async function main(): Promise<void> {
   const printer = createPrinter();
   let controller: AbortController | null = null;
   let busy = false;
+  let terminating = false;
 
   const interrupt = createSigintHandler({
     isBusy: () => busy,
@@ -281,12 +306,21 @@ async function main(): Promise<void> {
   });
   process.on("SIGINT", interrupt);
   rl.on("SIGINT", interrupt);
+  const terminate = (): void => {
+    terminating = true;
+    process.exitCode = 143;
+    controller?.abort();
+    rl.close();
+    process.stdin.pause();
+  };
+  process.on("SIGTERM", terminate);
   const prompt = () => {
-    if (!isClosed(rl) && process.stdin.isTTY && !question)
+    if (!terminating && !isClosed(rl) && process.stdin.isTTY && !question)
       process.stdout.write("ты > ");
   };
 
   async function onLine(line: string): Promise<void> {
+    if (terminating) return;
     const text = line.trim();
     if (!text) return prompt();
     if (text === "/exit" || text === "/quit") {
@@ -311,7 +345,7 @@ async function main(): Promise<void> {
     printer.resetSend();
     try {
       const answer = await agent.send(text);
-      if (!process.stdin.isTTY && answer.startsWith("[harness]"))
+      if (!terminating && !process.stdin.isTTY && answer.startsWith("[harness]"))
         process.exitCode = 1;
       printer.flush();
       // Ответ, который уже прозвучал стримингом, повторно не печатаем.
@@ -328,7 +362,8 @@ async function main(): Promise<void> {
     } catch (err) {
       printer.flush();
       const msg = err instanceof Error ? err.message : String(err);
-      process.exitCode = 1;
+      if (!terminating && !(err instanceof Error && err.name === "AbortError" && process.stdin.isTTY))
+        process.exitCode = 1;
       process.stdout.write(
         err instanceof Error && err.name === "AbortError"
           ? "\n[прервано]\n"
@@ -388,6 +423,7 @@ async function main(): Promise<void> {
   } finally {
     rl.close();
     process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
   }
 }
 
@@ -467,6 +503,6 @@ const isMain = isMainEntry();
 if (isMain) {
   main().catch((err) => {
     console.error(err);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.5 - Maintenance candidate
+
+- Fix SSE lone-CR, mixed newline, UTF-8 EOF and exact data decoding.
+- Preserve literal fenced TOOL examples in plain output.
+- Keep an explicit disabled context distinct from automatic discovery.
+- Redact model-list error credentials and cancel unread error responses.
+- Normalize tool IDs reused across completions. Refuse filtered, incomplete or missing tool calls, and report absent/truncated final text; retry a valid empty response once with tools disabled.
+- Close interrupted turns and preserve a budgeted assistant boundary during compaction.
+- Graceful SIGTERM cancellation for CLI/TUI and external SIGINT cleanup in TUI; preserve success exit after interactive Ctrl+C recovery.
+- Maintain five tools, settings path, zero dependencies and native TypeScript.
+
 ## 1.0.4 - 2026-12-13
 
 - Add Bing as a third web-search source after DuckDuckGo HTML and Lite. Continue

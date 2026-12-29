@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   ROLE_OVERHEAD_TOKENS,
+  COMPACTED_BOUNDARY,
   TEMPLATE_BASE_TOKENS,
   ContextOverflowError,
   compactHistory,
@@ -138,7 +139,7 @@ test("фаза 2: если сокращений не хватает — удал
   // бюджет заведомо мал: даже с сокращениями не влезает
   const out = await compactHistory(
     h,
-    { totalTokens: 200, reserveTokens: 0, toolsTokens: 0 },
+    { totalTokens: 200 + (await totalTokens([{role:"assistant",content:COMPACTED_BOUNDARY}],counter)), reserveTokens: 0, toolsTokens: 0 },
     counter,
   );
   // исходная задача (первое user) и последний запрос сохранены
@@ -404,7 +405,7 @@ test("L17: после компактизации агент продолжает
     JSON.stringify(toolSpecs([tool]).map(wireTool)),
   );
   const reserve = 200;
-  const usable = head + currentGroup;
+  const usable = head + currentGroup + await size({role:"assistant",content:COMPACTED_BOUNDARY});
   const contextTokens = usable + reserve + toolsTokens + TEMPLATE_BASE_TOKENS;
 
   const agent = new Agent(provider, [tool], {
@@ -466,4 +467,22 @@ test("L17: после компактизации агент продолжает
     agent.compactionStats.droppedBlocks >= 1,
     "удалённые блоки учтены в статистике",
   );
+});
+
+test("compaction preserves an assistant boundary between retained original and latest users", async () => {
+  const h:ChatMessage[]=[
+    {role:"system",content:"SYS"},
+    {role:"user",content:"FIRST"},
+    {role:"assistant",content:"x".repeat(5000)},
+    {role:"user",content:"SECOND"},
+    {role:"assistant",content:"y".repeat(5000)},
+    {role:"user",content:"LATEST"},
+  ];
+  const c=charCounter();
+  const result=await compactHistory(h,{totalTokens:220,reserveTokens:0,toolsTokens:0,templateTokens:0},c);
+  assert.deepEqual(result.map(m=>m.role),["system","user","assistant","user"]);
+  assert.equal(result[1]?.content,"FIRST");
+  assert.equal(result.at(-1)?.content,"LATEST");
+  assert.ok((await totalTokens(result,c))<=220);
+  await assert.rejects(()=>compactHistory(h,{totalTokens:150,reserveTokens:0,toolsTokens:0,templateTokens:0},c),ContextOverflowError);
 });

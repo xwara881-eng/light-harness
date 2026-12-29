@@ -1,6 +1,6 @@
 {
   "name": "light-harness-legacy",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "license": "MIT",
   "private": true,
   "description": "Light Harness Legacy — замороженная стабильная редакция: локальный агент-харнесс (толерантные tool-calls, стриминг, CLI/TUI). Zero deps, Node >= 23.6. Команда light-harness-legacy (алиас harness для совместимости).",

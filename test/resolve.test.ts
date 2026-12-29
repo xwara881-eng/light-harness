@@ -319,3 +319,37 @@ test("resolveProviderFromEnv: API-ключ не попадает в note (пун
     stub.restore();
   }
 });
+
+test("HARNESS_CTX=0 explicitly disables automatic context discovery", async () => {
+  const calls:string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input); calls.push(url);
+    if(url.endsWith("/props")) return Response.json({n_ctx:8192});
+    if(url.endsWith("/api/v1/models")) return Response.json([{id:"m",state:"loaded",context_length:4096}]);
+    return new Response("no", {status:404});
+  }) as typeof fetch;
+  try {
+    const r = await resolveProviderFromEnv({...LMSTUDIO_ENV,HARNESS_MODEL:"m",HARNESS_CTX:"0"});
+    assert.equal(r.contextTokens,undefined);
+    assert.ok(!calls.some(u=>u.endsWith("/props")||u.endsWith("/api/v1/models")));
+  } finally {globalThis.fetch=original;}
+});
+
+test("listModels does not echo the API key returned by an untrusted error", async () => {
+  const secret="synthetic-key-abs-123";
+  const stub=stubFetch({"/v1/models":()=>new Response("invalid "+secret,{status:401})});
+  try {
+    await assert.rejects(()=>listModels("http://127.0.0.1:1234/v1",secret,{throwOnError:true}),
+      (e:Error)=>/HTTP 401/.test(e.message)&&!e.message.includes(secret));
+  } finally {stub.restore();}
+});
+
+test("listModels cancels unread non-success response bodies", async () => {
+  let cancelled=false;
+  const stub=stubFetch({"/v1/models":()=>new Response(new ReadableStream({cancel(){cancelled=true;}}),{status:401})});
+  try {
+    assert.equal(await listModels("http://127.0.0.1:1234/v1"),null);
+    assert.ok(cancelled);
+  } finally {stub.restore();}
+});

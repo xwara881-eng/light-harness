@@ -4,6 +4,7 @@ import type { TokenCounter } from "./tokens.ts";
 export const ROLE_OVERHEAD_TOKENS = 12;
 export const TEMPLATE_BASE_TOKENS = 32;
 export const SHRINK_ARGS_MIN_CHARS = 200;
+export const COMPACTED_BOUNDARY = "[контекст сокращён]";
 
 export function historyChars(history: ChatMessage[]): number {
   return history.reduce(
@@ -156,6 +157,8 @@ export async function compactHistory(
     current.push(i);
   }
   if (current.length) oldTurns.push(current);
+  const boundaryMessage: ChatMessage = { role: "assistant", content: COMPACTED_BOUNDARY };
+  let bridge = false;
   for (const turn of oldTurns) {
     if (total <= usable) break;
     for (const i of turn) {
@@ -163,6 +166,13 @@ export async function compactHistory(
       total -= costs[i]!;
     }
     delta.droppedBlocks++;
+    if (!bridge && first >= 0) {
+      // The first user is preserved as an anchor. Once its completed
+      // reply block is removed, insert and account for a short assistant
+      // marker; otherwise strict templates see adjacent user roles.
+      total += await cost(boundaryMessage);
+      bridge = true;
+    }
   }
   if (total > usable) throw new ContextOverflowError(total, usable);
   budget.signal?.throwIfAborted();
@@ -171,5 +181,7 @@ export async function compactHistory(
     stats.shrunkArgs += delta.shrunkArgs;
     stats.droppedBlocks += delta.droppedBlocks;
   }
-  return messages.filter((_, i) => !removed.has(i));
+  const result = messages.filter((_, i) => !removed.has(i));
+  if (bridge) result.splice(first + 1, 0, boundaryMessage);
+  return result;
 }

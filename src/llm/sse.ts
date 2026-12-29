@@ -12,14 +12,19 @@ export async function* parseSSE(
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let previousCR = false;
+  function append(text: string): void {
+    if (!text) return;
+    // CR, LF and CRLF are all SSE line terminators. A CR at the end of
+    // a chunk is already a newline; swallow exactly one following LF.
+    const normalized = previousCR && text.startsWith("\n") ? text.slice(1) : text;
+    previousCR = text.endsWith("\r");
+    buf += normalized.replace(/\r\n?/g, "\n");
+  }
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      // Серверы шлют события и через \r\n\r\n: нормализуем переносы, иначе
-      // блоки не распознаются и поток «молча» отдаёт пустой ответ.
-      buf = buf.replaceAll("\r\n", "\n");
+      append(done ? decoder.decode() : decoder.decode(value, { stream: true }));
       let idx = buf.indexOf("\n\n");
       while (idx !== -1) {
         const raw = buf.slice(0, idx);
@@ -28,10 +33,11 @@ export async function* parseSSE(
         if (msg) yield msg;
         idx = buf.indexOf("\n\n");
       }
+      if (done) break;
     }
-    const tail = buf.trim();
-    if (tail) {
-      const msg = parseEventBlock(tail);
+    // Preserve payload whitespace for a compatible EOF-terminated event.
+    if (buf) {
+      const msg = parseEventBlock(buf);
       if (msg) yield msg;
     }
   } finally {

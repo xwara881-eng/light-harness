@@ -60,3 +60,28 @@ test("\\r\\n, разорванный между чанками, тоже нор�
   );
   assert.deepEqual(msgs, [{ data: '{"a":1}' }, { data: "[DONE]" }]);
 });
+
+test("SSE: CR-only event delimiters and trailing payload spaces are retained", async () => {
+  assert.deepEqual(await collect(streamOf(["data: x\r", "\rdata: y\r\r"])), [
+    {data:"x"},{data:"y"},
+  ]);
+  assert.deepEqual(await collect(streamOf(["data: trailing  "])), [{data:"trailing  "}]);
+});
+
+test("SSE: mixed CR/CRLF/LF delimiters split across multiple chunks", async () => {
+  assert.deepEqual(await collect(streamOf(["data: a\r","\n\r","data: b\r\n","\n"])), [
+    {data:"a"},{data:"b"},
+  ]);
+});
+
+test("SSE: UTF-8 bytes split across chunks are decoded without loss", async () => {
+  const enc=new TextEncoder(), bytes=enc.encode("data: кириллица🙂\n\n");
+  const stream=new ReadableStream<Uint8Array>({start(c){for(const b of bytes)c.enqueue(Uint8Array.of(b)); c.close();}});
+  assert.deepEqual(await collect(stream),[{data:"кириллица🙂"}]);
+});
+
+test("SSE: EOF flush handles an incomplete UTF-8 sequence deterministically", async () => {
+  const enc=new TextEncoder();
+  const stream=new ReadableStream<Uint8Array>({start(c){c.enqueue(enc.encode("data: x"));c.enqueue(Uint8Array.of(0xd0));c.close();}});
+  assert.deepEqual(await collect(stream),[{data:"x\uFFFD"}]);
+});

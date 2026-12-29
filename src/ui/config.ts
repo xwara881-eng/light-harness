@@ -31,6 +31,7 @@ export interface ResolvedSettings extends HarnessConfig {
   baseUrl: string;
   reasoningExpanded: boolean;
   baseUrlSource: "env" | "config" | "default";
+  contextDisabled?: boolean;
 }
 
 export function configPath(env: Env = process.env): string {
@@ -118,6 +119,7 @@ export function resolveSettings(
     apiKey:
       env.HARNESS_API_KEY ??
       (sameServerOrigin(savedUrl, baseUrl) ? cfg.apiKey : undefined),
+    contextDisabled: env.HARNESS_CTX === "0",
     contextTokens:
       env.HARNESS_CTX === "0"
         ? undefined
@@ -136,7 +138,7 @@ export function applySettingsToEnv(s: ResolvedSettings, env: Env): void {
     HARNESS_BASE_URL: s.baseUrl,
     HARNESS_MODEL: s.model,
     HARNESS_API_KEY: s.apiKey,
-    HARNESS_CTX: s.contextTokens,
+    HARNESS_CTX: s.contextDisabled ? "0" : s.contextTokens,
     HARNESS_MAX_STEPS: s.maxSteps,
   })) {
     if (v === undefined) delete env[k];

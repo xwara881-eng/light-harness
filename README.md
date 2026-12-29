@@ -1,12 +1,12 @@
 # Light Harness Legacy
 
-**Stable maintenance release:** `v1.0.4` (`legacy-v1.0.4`). Zero runtime dependencies. Node.js **23.6 or newer** is required for native TypeScript execution.
+**Maintenance candidate (native Windows/macOS acceptance pending):** `v1.0.5` (`legacy-v1.0.5`). Zero runtime dependencies. Node.js **23.6 or newer** is required for native TypeScript execution.
 
 A small terminal agent for local OpenAI-compatible models: LM Studio, llama.cpp, Ollama, or another chat-completions endpoint. The agent has five built-in tools: `read_file`, `write_file`, `edit_file`, `run_shell`, and `web_search`. File tools are confined to the launch directory. Shell commands require an explicit interactive confirmation. Web destinations are DNS-checked and pinned to public addresses; web page contents are treated as untrusted data.
 
 ## Install
 
-Download and extract **`light-harness-legacy-v1.0.4.zip`** from this repository's GitHub Releases page. Verify it against the adjacent `.sha256` file when available.
+Download and extract **`light-harness-legacy-v1.0.5.zip`** from the candidate handoff or the GitHub Releases page after publication. Verify it against the adjacent `.sha256` file when available.
 
 **Windows PowerShell** (run from the extracted folder):
 

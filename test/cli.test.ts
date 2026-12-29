@@ -276,3 +276,43 @@ test("confirm: уже отменённый сигнал — мгновенный
   assert.ok(!out.includes("выполнить?"), "вопрос не задаётся");
   rl.close();
 });
+
+test("printer retains a literal TOOL example inside Markdown fences across chunks", () => {
+  const p=createPrinter();
+  const out=captureStdout(()=>{
+    for(const text of ["``","`json\nTO","OL:{\"name\":\"x\"}\n","```\n","TOOL:{\"name\":\"y\"}\n"])
+      p.printEvent({type:"text_delta",text});
+    p.flush();
+  });
+  assert.match(out,/TOOL:\{"name":"x"\}/);
+  assert.doesNotMatch(out,/TOOL:\{"name":"y"\}/);
+});
+
+test("plain CLI: SIGTERM cancels active request and skips queued work (POSIX)", {skip: process.platform==="win32",timeout:6000}, async () => {
+  const {spawn}=await import("node:child_process");
+  const cwd=mkdtempSync(path.join(tmpdir(),"legacy-term-"));
+  const child=spawn(process.execPath,[path.resolve("src/cli.ts"),"--plain"],{
+    cwd,env:{...process.env,HARNESS_PROVIDER:"mock",HARNESS_CONFIG:path.join(cwd,"cfg.json"),
+      HARNESS_MOCK_DELAY:"4000",HARNESS_MOCK_SCRIPT:JSON.stringify([{content:"NOT_REACHED",tool_calls:[]}])},
+    stdio:["pipe","pipe","pipe"],
+  });
+  const result=new Promise<{code:number|null;signal:NodeJS.Signals|null}>((resolve,reject)=>{
+    child.once("error",reject); child.once("close",(code,signal)=>resolve({code,signal}));
+  });
+  let out="";
+  try {
+    await new Promise<void>((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error("CLI banner timeout")),2000);
+      child.stdout.on("data",d=>{
+        out+=String(d);
+        if(out.includes("команды:")){clearTimeout(timer);resolve();}
+      });
+    });
+    child.stdin.write("first\nsecond\n");
+    await new Promise(r=>setTimeout(r,150));
+    assert.ok(child.kill("SIGTERM"));
+    assert.deepEqual(await result,{code:143,signal:null});
+    assert.match(out,/\[прервано\]/);
+    assert.doesNotMatch(out,/NOT_REACHED/);
+  } finally {child.stdin.destroy(); if(child.exitCode===null&&child.signalCode===null) child.kill("SIGKILL"); rmSync(cwd,{recursive:true,force:true});}
+});

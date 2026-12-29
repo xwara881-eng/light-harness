@@ -1,4 +1,4 @@
-LIGHT HARNESS LEGACY 1.0.4
+LIGHT HARNESS LEGACY 1.0.5
 ==========================
 
 Requirements: Node.js >= 23.6 and npm. Runtime dependencies: none.

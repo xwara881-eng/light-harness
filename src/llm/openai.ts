@@ -169,6 +169,7 @@ async function parseJsonResponse(
   let json: {
     choices?: Array<{
       message?: {
+        role?: string;
         content?: string | null;
         tool_calls?: unknown[];
         reasoning?: string | null;
@@ -192,15 +193,21 @@ async function parseJsonResponse(
   }
   const choice = json?.choices?.[0];
   const msg = choice?.message;
+  const validEmpty = msg && typeof msg === "object" &&
+    (msg.role === undefined || msg.role === "assistant") &&
+    "content" in msg && (msg.content === null || msg.content === "") &&
+    typeof choice?.finish_reason === "string" && choice.finish_reason !== "";
   if (
-    !msg ||
+    !msg || typeof msg !== "object" ||
+    (msg.role !== undefined && msg.role !== "assistant") ||
     "error" in json ||
     (msg.content != null && typeof msg.content !== "string") ||
     (msg.tool_calls !== undefined && !Array.isArray(msg.tool_calls)) ||
     (!msg.content &&
       !msg.tool_calls?.length &&
       !msg.reasoning &&
-      !msg.reasoning_content)
+      !msg.reasoning_content &&
+      !validEmpty)
   ) {
     throw new Error("Некорректный ответ сервера: нет допустимого сообщения");
   }
@@ -231,6 +238,7 @@ async function streamChat(
   let usage: TokenUsage | undefined;
   const calls = new Map<number, ToolCallAcc>();
   let sawDone = false;
+  let sawTerminalChoice = false;
 
   for await (const msg of parseSSE(body)) {
     touch();
@@ -277,7 +285,10 @@ async function streamChat(
       };
     }
     const choice = chunk.choices?.[0];
-    if (choice?.finish_reason) finishReason = choice.finish_reason;
+    if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
+      finishReason = choice.finish_reason;
+      sawTerminalChoice = true;
+    }
     const delta = choice?.delta;
     if (!delta) continue;
     // Reasoning-дельты (LM Studio, r1-модели) копятся отдельно и НЕ попадают
@@ -333,7 +344,7 @@ async function streamChat(
     };
   }
 
-  if (!content && !calls.size && !reasoning)
+  if (!content && !calls.size && !reasoning && !sawTerminalChoice)
     throw new Error("Пустой поток ответа");
   if ([...calls.values()].some((c) => !c.name))
     throw new Error("Не получено имя инструмента");

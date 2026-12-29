@@ -659,3 +659,83 @@ test("стриминг дельт доходит до onEvent", async () => {
     .map((e) => (e.type === "text_delta" ? e.text : ""));
   assert.equal(deltas.join(""), "привет мир");
 });
+
+test("server IDs reused across batches and turns remain unique in wire history", async () => {
+  const {agent}=makeAgent([
+    toolCallResponse("read_file",{path:"a"},"same"),
+    toolCallResponse("read_file",{path:"b"},"same"),
+    textResponse("ok"),
+    toolCallResponse("read_file",{path:"c"},"same"),
+    textResponse("next"),
+  ]);
+  assert.equal(await agent.send("first"),"ok");
+  assert.equal(await agent.send("second"),"next");
+  const ids=agent.history.flatMap(m=>m.tool_calls?.map(c=>c.id)??[]);
+  assert.equal(new Set(ids).size,ids.length);
+  assert.deepEqual(agent.history.filter(m=>m.role==="tool").map(m=>m.tool_call_id),ids);
+});
+
+test("truncated text-only generation is not reported as complete", async () => {
+  const {agent}=makeAgent([{content:"partial",tool_calls:[],finishReason:"length"}]);
+  const answer=await agent.send("test");
+  assert.match(answer,/^\[harness\].*length/);
+  assert.equal(agent.history.at(-1)?.content,"partial");
+});
+
+test("explicit server rejection with tool calls cannot mutate workspace", async () => {
+  const cwd=mkdtempSync(path.join(tmpdir(),"legacy-finish-"));
+  const {agent}=makeAgent([{...toolCallResponse("write_file",{path:"leak.txt",content:"x"}),finishReason:"content_filter"}],cwd);
+  const answer=await agent.send("test");
+  assert.match(answer,/^\[harness\]/);
+  assert.equal(existsSync(path.join(cwd,"leak.txt")),false);
+});
+
+test("reasoning without final answer is explicitly reported", async () => {
+  const empty={content:null,reasoning:"thinking",tool_calls:[]};
+  const {agent,provider}=makeAgent([empty,empty]);
+  const answer=await agent.send("test");
+  assert.match(answer,/^\[harness\]/);
+  assert.ok(agent.history.at(-1)?.content?.trim());
+  assert.equal(provider.calls,2);
+});
+
+test("failed previous turn is closed before a second user prompt", async () => {
+  let n=0;
+  let observed:string[]=[];
+  const provider={name:"probe",async chat(messages: import("../src/types.ts").ChatMessage[]) {
+    n++;
+    if(n===1) throw new Error("temporary disconnect");
+    observed=messages.map(m=>m.role);
+    return textResponse("ok");
+  }};
+  const agent=new Agent(provider,[]);
+  await assert.rejects(()=>agent.send("first"),/disconnect/);
+  assert.equal(await agent.send("second"),"ok");
+  assert.deepEqual(observed,["system","user","assistant","user"]);
+});
+
+test("tool_calls finish without any call is not a successful final answer", async () => {
+  const {agent}=makeAgent([{content:"I will use a tool",tool_calls:[],finishReason:"tool_calls"}]);
+  assert.match(await agent.send("test"),/^\[harness\]/);
+});
+
+test("one empty valid answer gets a bounded no-tools synthesis, with no synthetic user turn", async () => {
+  const seen:number[]=[];
+  const provider={name:"probe",async chat(messages: import("../src/types.ts").ChatMessage[],tools:import("../src/types.ts").ToolSpec[]) {
+    seen.push(tools.length);
+    assert.equal(messages.filter(m=>m.role==="user").length,1);
+    return seen.length===1 ? {content:null,tool_calls:[],finishReason:"stop"} : textResponse("final");
+  }};
+  const agent=new Agent(provider,builtinTools());
+  assert.equal(await agent.send("first"),"final");
+  assert.deepEqual(seen,[5,0]);
+});
+
+test("no-tools synthesis cannot execute tools offered by the model", async () => {
+  const cwd=mkdtempSync(path.join(tmpdir(),"legacy-synthesis-"));
+  const {agent,provider}=makeAgent([{content:null,tool_calls:[],finishReason:"stop"},toolCallResponse("write_file",{path:"unexpected",content:"x"})],cwd);
+  const answer=await agent.send("test");
+  assert.match(answer,/^\[harness\]/);
+  assert.equal(provider.calls,2);
+  assert.equal(existsSync(path.join(cwd,"unexpected")),false);
+});

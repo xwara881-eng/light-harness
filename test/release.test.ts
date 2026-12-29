@@ -19,6 +19,7 @@ import {
   ContextOverflowError,
   serializeMessage,
   ROLE_OVERHEAD_TOKENS,
+  COMPACTED_BOUNDARY,
 } from "../src/agent/context.ts";
 import {
   createMockProvider,
@@ -73,10 +74,11 @@ const group = (id: string, args: unknown = {}): ChatMessage[] => [
 
 test("компактизация сохраняет оба задания и целую последнюю группу или честно отказывает", async () => {
   const task: ChatMessage = { role: "user", content: "latest" };
-  const required = [...head, task, ...group("a"), ...group("b")];
+  const boundary: ChatMessage = {role:"assistant",content:COMPACTED_BOUNDARY};
+  const required = [...head, boundary, task, ...group("a"), ...group("b")];
   const history: ChatMessage[] = [
     ...head,
-    { role: "assistant", content: "old" },
+    { role: "assistant", content: "old".repeat(100) },
     task,
     ...group("a"),
     ...group("b"),
@@ -130,7 +132,7 @@ test("объектные аргументы сокращаются выборо�
     ),
   ];
   let counts = 0;
-  await compactHistory(history, budget(180), {
+  await compactHistory(history, budget(180 + size([{role:"assistant",content:COMPACTED_BOUNDARY}])), {
     ...counter,
     count: async (s) => {
       counts++;

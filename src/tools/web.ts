@@ -23,7 +23,7 @@ const MAX_BODY_BYTES = 1_500_000; // размер ответа, читаемог
 const MAX_RESULT_CHARS = 4000; // общий лимит результата инструмента
 const MAX_RESULTS = 5;
 const MAX_REDIRECTS = 5;
-const USER_AGENT = "Mozilla/5.0 (compatible; harness-agent/1.0.3)";
+const USER_AGENT = "Mozilla/5.0 (compatible; harness-agent/1.0.5)";
 
 export interface WebDeps {
   fetchImpl?: typeof fetch;

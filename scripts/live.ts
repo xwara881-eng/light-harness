@@ -204,7 +204,10 @@ async function main() {
       if (name === "compact")
         agent.history.push(
           { role: "user", content: "Отвечай кратко." },
-          { role: "assistant", content: "Понял." },
+          {
+            role: "assistant",
+            content: "Понял. Сохраню краткий стиль ответа: только нужные факты, результат и минимальные пояснения. Не буду повторять общие вводные и не буду добавлять догадки.",
+          },
         );
       const answer = await send(prompts[name]);
       const results = events

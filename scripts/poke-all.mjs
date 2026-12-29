@@ -291,7 +291,7 @@ stdin.write("/clear\r");
 await tick(250);
 check(
   "S11: после /clear панель вернулась",
-  view().slice(-2000).includes("harness v1.0.4 Legacy"),
+  view().slice(-2000).includes("harness v1.0.5 Legacy"),
 );
 mark = view().length;
 stdin.write("/reset\r");

@@ -232,6 +232,8 @@ export async function startTui(io: TuiIo): Promise<void> {
     wiz = null;
     controller?.abort();
     stdout.off?.("resize", onResize);
+    process.off("SIGTERM", terminate);
+    process.off("SIGINT", interruptProcess);
     editor.stop();
     const draining = activeTurn;
     if (draining) void draining.then(finishSession, finishSession);
@@ -242,6 +244,9 @@ export async function startTui(io: TuiIo): Promise<void> {
       stdin.pause();
     }
   }
+
+  function terminate(): void { shutdown(143); }
+  function interruptProcess(): void { shutdown(130); }
 
   async function handleLine(raw: string): Promise<void> {
     const text = raw.trim();
@@ -530,6 +535,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         patch.baseUrl = next.baseUrl;
         break;
       case "contextTokens":
+        next.contextDisabled = false;
         patch.contextTokens = next.contextTokens = /^(0|auto)$/i.test(value)
           ? undefined
           : positiveInteger(value, key);
@@ -763,7 +769,7 @@ export async function startTui(io: TuiIo): Promise<void> {
   renderer.setReasoningExpanded(settings.reasoningExpanded);
   const bannerInfo = () => ({
     name: "harness",
-    version: "1.0.4 Legacy",
+    version: "1.0.5 Legacy",
     model: settings.model ?? "(не выбрана)",
     cwd: process.cwd(),
     connection: `${resolved.note} · ${settings.baseUrl}`,
@@ -791,6 +797,8 @@ export async function startTui(io: TuiIo): Promise<void> {
   }
   stdout.on?.("resize", onResize);
 
+  process.on("SIGTERM", terminate);
+  process.on("SIGINT", interruptProcess);
   editor.start();
   io.onReady?.();
   await done;

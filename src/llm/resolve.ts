@@ -52,12 +52,42 @@ async function fetchJson(
       signal: ac.signal,
       redirect: "error",
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      void resp.body?.cancel().catch(() => {});
+      return null;
+    }
     return await resp.json().catch(() => null);
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function redact(text: string, secret?: string): string {
+  return secret ? text.replaceAll(secret, "[REDACTED]") : text;
+}
+
+async function boundedErrorText(resp: Response): Promise<string> {
+  if (!resp.body) return "";
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    while (bytes < 4096) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const piece = value.subarray(0, 4096 - bytes);
+      bytes += piece.length;
+      text += decoder.decode(piece,{ stream: true });
+    }
+    return text + decoder.decode();
+  } catch {
+    return "";
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -110,19 +140,21 @@ export async function listModels(
     resp = await fetch(url, { headers, signal, redirect: "error" });
   } catch (err) {
     opts?.signal?.throwIfAborted();
-    if (opts?.throwOnError) throw new Error(`сеть: ${errText(err)}`);
+    if (opts?.throwOnError) throw new Error(`сеть: ${redact(errText(err), apiKey)}`);
     return null;
   }
   if (!resp.ok) {
     if (opts?.throwOnError) {
-      const body = await resp.text().catch(() => "");
+      const body = redact(await boundedErrorText(resp), apiKey);
       throw new Error(
         `HTTP ${resp.status} ${resp.statusText}: ${body.slice(0, 200)}`,
       );
     }
+    void resp.body?.cancel().catch(() => {});
     return null;
   }
   const json = await resp.json().catch(() => null);
+  opts?.signal?.throwIfAborted();
   if (!json || typeof json !== "object") return null;
   const data = (json as { data?: unknown }).data;
   if (!Array.isArray(data)) return null;
@@ -286,12 +318,13 @@ export async function resolveProviderFromEnv(
     ? await createTokenCounter(baseUrl, apiKey)
     : heuristicCounter();
   // Размер контекста: HARNESS_CTX > /api/v1/models (lmstudio) > без ограничения.
+  const contextDisabled = env.HARNESS_CTX === "0";
   let contextTokens =
-    env.HARNESS_CTX === "0"
+    contextDisabled
       ? undefined
       : positiveInteger(env.HARNESS_CTX, "HARNESS_CTX");
   if (
-    contextTokens === undefined &&
+    !contextDisabled && contextTokens === undefined &&
     (kind === "lmstudio" || kind === "openai") &&
     isLocalBaseUrl(baseUrl)
   ) {
@@ -299,7 +332,7 @@ export async function resolveProviderFromEnv(
     contextTokens = await loadedContextTokens(baseUrl, apiKey, model);
   }
   if (
-    contextTokens === undefined &&
+    !contextDisabled && contextTokens === undefined &&
     kind !== "mock" &&
     isLocalBaseUrl(baseUrl)
   ) {

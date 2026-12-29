@@ -125,6 +125,16 @@ export class Agent {
 
   async send(userText: string): Promise<string> {
     this.checkAbort();
+    // Recover the dialogue boundary after a transport failure, cancellation
+    // or step limit. Keep the already-recorded tool results, but do not send
+    // two user messages in succession (strict local chat templates reject it).
+    const previousMessage = this.history.at(-1);
+    if (previousMessage?.role === "user" || previousMessage?.role === "tool") {
+      this.history.push({
+        role: "assistant",
+        content: "[harness] Предыдущий запрос завершился без финального ответа.",
+      });
+    }
     // Anti-loop живёт внутри одного запроса: на новый пользовательский запрос
     // счётчики сбрасываются, чтобы не блокировать легитимные повторные вызовы.
     this.repeatGuard.clear();
@@ -140,6 +150,7 @@ export class Agent {
     const timeoutMs = this.opts.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
     const specs: ToolSpec[] = toolSpecs(this.tools);
     let parseRetries = 0;
+    let synthesisOnly = false;
 
     for (let step = 1; step <= maxSteps; step++) {
       this.checkAbort();
@@ -154,7 +165,7 @@ export class Agent {
           this.opts.generationReserve ??
           this.provider.maxTokens ??
           Math.min(2048, Math.floor(this.opts.contextTokens / 8));
-        const toolsTokens = specs.length
+        const toolsTokens = specs.length && !synthesisOnly
           ? await counter.count(
               JSON.stringify(specs.map(wireTool)),
               this.opts.signal,
@@ -185,7 +196,7 @@ export class Agent {
 
       this.checkAbort();
       const t0 = Date.now();
-      const res = await this.provider.chat(this.history, specs, {
+      const res = await this.provider.chat(this.history, synthesisOnly ? [] : specs, {
         signal: this.opts.signal,
         onText: (delta) =>
           this.opts.onEvent?.({ type: "text_delta", text: delta }),
@@ -236,13 +247,42 @@ export class Agent {
       // Генерация оборвана (finish_reason=length): оборванными могут быть любые
       // вызовы — и нативные tool_calls, и текстовые TOOL:-строки (последняя могла
       // обрезаться на середине). Фрагменты вызовов выполнять нельзя.
-      if (res.finishReason === "length" && calls.length) {
+      if (res.finishReason === "length") {
         this.history.push({ role: "assistant", content: res.content ?? "" });
-        return "[harness] Генерация прервана (finish_reason=length): tool-call оборван и не выполнялся. Повтори задачу.";
+        return calls.length
+          ? "[harness] Генерация прервана (finish_reason=length): tool-call оборван и не выполнялся. Повтори задачу."
+          : "[harness] Генерация прервана (finish_reason=length): ответ неполный. Увеличь лимит или попроси продолжение.";
       }
 
+      if (res.finishReason && ["content_filter","cancelled","canceled","error","incomplete"].includes(res.finishReason)) {
+        const message = `[harness] Сервер завершил запрос с finish_reason=${res.finishReason}. Вызовы не выполнены, ответ неполный.`;
+        this.history.push({ role: "assistant", content: res.content?.trim() ? res.content : message });
+        return message;
+      }
+      if (synthesisOnly && calls.length) {
+        const message = "[harness] Модель не вернула финальный ответ при повторе без инструментов. Дополнительные вызовы не выполнены.";
+        this.history.push({ role: "assistant", content: message });
+        return message;
+      }
       if (!calls.length) {
+        if (res.finishReason === "tool_calls") {
+          const message = "[harness] Сервер завершил запрос с finish_reason=tool_calls, но не вернул ни одного вызова.";
+          this.history.push({ role: "assistant", content: message });
+          return message;
+        }
         const text = res.content ?? "";
+        if (!text.trim()) {
+          // Local models sometimes terminate a valid assistant turn without
+          // final text. Retry at most once within maxSteps, without schema or
+          // tool execution, retaining the actual user and tool-result history.
+          if (!synthesisOnly && step < maxSteps) {
+            synthesisOnly = true;
+            continue;
+          }
+          const message = "[harness] Модель не вернула финальный текст. Повтори задачу или проверь лимит генерации.";
+          this.history.push({ role: "assistant", content: message });
+          return message;
+        }
         this.history.push({ role: "assistant", content: text });
         return text;
       }
@@ -262,6 +302,18 @@ export class Agent {
         }
         ids.add(call.id);
       }
+      // Some local servers restart their generated IDs on every completion.
+      // Keep native IDs when possible, but give cross-batch collisions an
+      // unambiguous wire ID, reserving all IDs in the current batch as well.
+      const priorIds = new Set(this.history.flatMap(m => m.tool_calls?.map(c => c.id) ?? []));
+      let suffix = 0;
+      calls = calls.map(call => {
+        if (!priorIds.has(call.id)) return call;
+        let id: string;
+        do { id = `call_legacy_${++suffix}`; } while (priorIds.has(id) || ids.has(id));
+        ids.add(id);
+        return {...call, id};
+      });
       this.history.push({
         role: "assistant",
         content: res.content,
