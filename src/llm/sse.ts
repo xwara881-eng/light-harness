@@ -12,14 +12,21 @@ export async function* parseSSE(
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buf = "";
+  let trailingCR = false;
+  let eof = false;
+  // Normalize only the incoming text; preserve a trailing CR until the next
+  // chunk so split CRLF is one newline, while bare CR is valid SSE too.
+  const normalize = (text: string, last = false): string => {
+    if (trailingCR) text = "\r" + text;
+    trailingCR = !last && text.endsWith("\r");
+    if (trailingCR) text = text.slice(0, -1);
+    return text.replace(/\r\n|\r/g, "\n");
+  };
   try {
-    while (true) {
+    while (!eof) {
       const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      // Серверы шлют события и через \r\n\r\n: нормализуем переносы, иначе
-      // блоки не распознаются и поток «молча» отдаёт пустой ответ.
-      buf = buf.replaceAll("\r\n", "\n");
+      eof = done;
+      buf += normalize(done ? decoder.decode() : decoder.decode(value, { stream: true }), done);
       let idx = buf.indexOf("\n\n");
       while (idx !== -1) {
         const raw = buf.slice(0, idx);
@@ -29,12 +36,14 @@ export async function* parseSSE(
         idx = buf.indexOf("\n\n");
       }
     }
-    const tail = buf.trim();
-    if (tail) {
-      const msg = parseEventBlock(tail);
+    if (buf.trim()) {
+      const msg = parseEventBlock(buf);
       if (msg) yield msg;
     }
   } finally {
+    // Consumers stop on a terminal event even when the server keeps the
+    // connection open. Release the body, not just its reader lock.
+    if (!eof) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

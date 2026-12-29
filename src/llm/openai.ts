@@ -14,6 +14,7 @@ import type {
 import { parseSSE } from "./sse.ts";
 import { AccessDeniedError, providerHttpError } from "./protocol.ts";
 import { chatCompletionsUrl } from "./urls.ts";
+import { jsonRequest } from "./request-body.ts";
 
 export interface OpenAICompatOptions {
   /** Например http://127.0.0.1:1234/v1 (включая /v1) или http://host:port */
@@ -72,15 +73,13 @@ export function createOpenAICompatProvider(opts: OpenAICompatOptions): Provider 
 
       const post = async (stream: boolean): Promise<Response> => {
         try {
+          // Request usage in the final SSE chunk when the server supports it.
+          const request = jsonRequest(stream ? { ...baseBody, stream, stream_options: { include_usage: true } }
+            : { ...baseBody, stream }, messages);
           return await fetch(url, {
+            ...request,
             method: "POST",
-            headers,
-            // stream_options.include_usage — просьба прислать usage в последнем
-            // чанке; серверы без поддержки его игнорируют ( llama.cpp, LM Studio,
-            // OpenAI-совместимые прокси). Без него токены в отчётах = 0.
-            body: JSON.stringify(
-              stream ? { ...baseBody, stream: true, stream_options: { include_usage: true } } : { ...baseBody, stream: false },
-            ),
+            headers: request.headers ? { ...headers, ...request.headers } : headers,
             signal: opts2.signal,
           });
         } catch (err) {
@@ -179,6 +178,7 @@ async function streamChat(body: ReadableStream<Uint8Array>, opts2: ChatOptions):
   let usage: TokenUsage | undefined;
   const calls = new Map<number, ToolCallAcc>();
   let sawDone = false;
+  let malformed = false;
 
   for await (const msg of parseSSE(body)) {
     if (opts2.signal?.aborted) {
@@ -205,8 +205,10 @@ async function streamChat(body: ReadableStream<Uint8Array>, opts2: ChatOptions):
     try {
       chunk = JSON.parse(msg.data);
     } catch {
-      continue; // не-JSON строка в потоке — пропускаем
+      malformed = true; // Missing a delta can change a tool argument.
+      continue;
     }
+    if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) { malformed = true; continue; }
     if (chunk.usage) {
       usage = {
         promptTokens: chunk.usage.prompt_tokens,
@@ -245,14 +247,14 @@ async function streamChat(body: ReadableStream<Uint8Array>, opts2: ChatOptions):
     }
   }
 
-  if (!sawDone) {
+  if (!sawDone || malformed) {
     // Неожиданный конец потока без признака завершения ([DONE]): tool-calls
     // из оборванного стрима могут быть обрезаны на середине аргументов —
     // не выполняем их. Текст, который успел прозвучать, сохраняем.
     return {
       content: content || null,
       tool_calls: [],
-      finishReason: finishReason ?? "length",
+      finishReason: "length",
       usage,
       reasoning: reasoning || undefined,
     };

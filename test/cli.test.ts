@@ -226,3 +226,48 @@ test("confirm: уже отменённый сигнал — мгновенный
   assert.ok(!out.includes("выполнить?"), "вопрос не задаётся");
   rl.close();
 });
+test("plain /exit and SIGTERM release stdin even when the pipe producer stays open", {timeout: 10000}, async () => {
+  const {spawn}=await import("node:child_process");
+  const {once}=await import("node:events");
+  const {setTimeout: delay}=await import("node:timers/promises");
+  const dir=mkdtempSync(path.join(tmpdir(),"lh-cli-exit-"));
+  try {
+    for (const close of ["/exit", "SIGTERM"] as const) {
+      const child=spawn(process.execPath,[path.resolve("src/cli.ts"),"--plain"],{env:{...process.env,HARNESS_PROVIDER:"mock",HARNESS_CONFIG:path.join(dir,"config.json")},stdio:["pipe","pipe","pipe"]});
+      let out="";child.stdout!.on("data",b=>{out+=b.toString();});child.stderr!.resume();
+      const ac=new AbortController();
+      try {
+        const deadline=Date.now()+2500;
+        while(!out.includes("ты > ")&&Date.now()<deadline)await delay(10);
+        assert.match(out,/ты > /);
+        const closed=once(child,"close",{signal:ac.signal});
+        if(close==="/exit")child.stdin!.write("/exit\n");else child.kill("SIGTERM");
+        const result=await Promise.race([closed,delay(2500,undefined,{signal:ac.signal}).then(()=>["timeout"])]);
+        assert.equal(result[0],close==="/exit"?0:143,`${close} did not exit with pipe open`);
+      } finally {ac.abort();child.stdin!.destroy();if(child.exitCode===null&&child.signalCode===null)child.kill("SIGKILL");}
+    }
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+test("plain input pipe processes every queued request before EOF", async()=>{
+  const {spawn}=await import("node:child_process");const {once}=await import("node:events");
+  const dir=mkdtempSync(path.join(tmpdir(),"lh-cli-pipe-"));
+  try{
+    const env={...process.env,HARNESS_PROVIDER:"mock",HARNESS_CONFIG:path.join(dir,"cfg"),HARNESS_MOCK_SCRIPT:JSON.stringify([{content:"unique-one",tool_calls:[]},{content:"unique-two",tool_calls:[]}]),HARNESS_MOCK_DELAY:"50"};
+    const child=spawn(process.execPath,[path.resolve("src/cli.ts"),"--plain"],{env,stdio:["pipe","pipe","pipe"]});
+    let out="";child.stdout!.on("data",b=>out+=b.toString());child.stderr!.resume();
+    child.stdin!.end("first\nsecond\n/exit\n");
+    const [code]=await once(child,"close");assert.equal(code,0);
+    assert.equal(out.match(/unique-one/g)?.length,1);assert.equal(out.match(/unique-two/g)?.length,1);
+    assert.ok(out.indexOf("unique-one")<out.indexOf("unique-two"));
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test("printer displays TOOL examples within a Markdown fence but hides actual marker lines",()=>{
+  const p=createPrinter();const out=captureStdout(()=>{
+    p.printEvent({type:"text_delta",text:"`"});p.printEvent({type:"text_delta",text:"``json\n"});
+    p.printEvent({type:"text_delta",text:'TOOL:{"name":"example"}\n```\n'});
+    p.printEvent({type:"text_delta",text:'TOOL:{"name":"actual"}\n'});p.flush();
+  });
+  assert.match(out,/TOOL:\{"name":"example"\}/);assert.doesNotMatch(out,/actual/);
+});

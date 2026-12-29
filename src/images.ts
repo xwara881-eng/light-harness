@@ -10,15 +10,15 @@ const FILE_LIMIT = 10 * MiB;
 export const IMAGE_BYTE_BUDGET = 64 * MiB;
 export const IMAGE_HELP = '/image "путь к файлу" [вопрос] · /image paste · /image list · /image clear';
 
-function makeImage(name: string, data: Buffer): ImageAttachment {
-  if (data.length > FILE_LIMIT) throw new Error("Изображение превышает 10 МБ");
+function makeImage(name: string, data: Buffer, encoded?: string, bytes = data.length): ImageAttachment {
+  if (bytes > FILE_LIMIT) throw new Error("Изображение превышает 10 МБ");
   let format: string;
   if (data.length >= 33 && data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" && data.toString("latin1", 12, 16) === "IHDR") format = "png";
   else if (data.length >= 12 && data[0] === 255 && data[1] === 216 && data[2] === 255) format = "jpeg";
   else if (data.length >= 20 && data.toString("latin1", 0, 4) === "RIFF" && /^WEBPVP8[ LX]$/.test(data.toString("latin1", 8, 16))) format = "webp";
   else if (data.length >= 13 && /^GIF8[79]a$/.test(data.toString("latin1", 0, 6))) format = "gif";
   else throw new Error("Файл не распознан. Используйте PNG, JPEG, WebP или GIF");
-  const image: ImageAttachment = { name, bytes: data.length, dataUrl: `data:image/${format};base64,${data.toString("base64")}` };
+  const image: ImageAttachment = { name, bytes, dataUrl: `data:image/${format};base64,${encoded ?? data.toString("base64")}` };
   // Approximate a patch grid for screenshots. The server reports actual usage after generation.
   if (format === "png") {
     const width = data.readUInt32BE(16), height = data.readUInt32BE(20);
@@ -71,7 +71,10 @@ export async function readClipboard(allowText: boolean): Promise<ImageAttachment
   if (stdout === "oversize") throw new Error("Изображение превышает 10 МБ");
   if (stdout.startsWith("[")) return JSON.parse(stdout);
   if (stdout.startsWith("text:")) return stdout.slice(5);
-  return makeImage("скриншот.png", Buffer.from(stdout, "base64"));
+  // PowerShell generated the PNG and the base64. Only decode the header to
+  // validate it and read the dimensions, then reuse the existing encoded data.
+  const bytes = 3 * (stdout.length / 4) - (stdout.endsWith("==") ? 2 : stdout.endsWith("=") ? 1 : 0);
+  return makeImage("скриншот.png", Buffer.from(stdout.slice(0, 44), "base64"), stdout, bytes);
 }
 
 export async function clipboardImages(cwd: string): Promise<ImageAttachment[]> {

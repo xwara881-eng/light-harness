@@ -153,3 +153,42 @@ function jsonResponse(body: unknown): Response {
 test("heuristicCounter: templateTokens не определён", () => {
   assert.equal(heuristicCounter().templateTokens, undefined);
 });
+test("token count deadline covers a stalled HTTP body, then retries exact counting", {timeout:3000}, async () => {
+  const {createServer}=await import("node:http"); const {once}=await import("node:events");
+  let calls=0;
+  const server=createServer((req,res)=>{
+    const chunks:Buffer[]=[];req.on("data",b=>chunks.push(b));req.on("end",()=>{
+      if(req.url!=="/tokenize"){res.writeHead(404);res.end();return;}
+      const val=JSON.parse(Buffer.concat(chunks).toString()).content;
+      if(val==="stall"&&calls++===0){res.writeHead(200,{"content-type":"application/json"});res.write('{"tokens":[');return;}
+      res.setHeader("content-type","application/json");res.end(JSON.stringify({tokens:Array(7).fill(0)}));
+    });
+  });
+  server.listen(0,"127.0.0.1");await once(server,"listening");
+  try {
+    const addr=server.address();assert.ok(addr&&typeof addr==="object");
+    const counter=await createTokenCounter(`http://127.0.0.1:${addr.port}/v1`,undefined,100);
+    assert.equal(counter.kind,"server");
+    const keepAlive=setTimeout(()=>{},1000);
+    const started=Date.now();
+    try {
+      const n=await Promise.race([counter.count("stall"),new Promise(resolve=>setTimeout(()=>resolve("blocked"),500))]);
+      assert.equal(n,estimateTokens("stall"));assert.ok(Date.now()-started<500);
+      assert.equal(await counter.count("stall"),7,"an approximate timeout result is not cached forever");
+    } finally {clearTimeout(keepAlive);}
+  } finally {server.closeAllConnections();server.close();}
+});
+
+test("tokenizer memo has a bounded entry count and skips approximate failures", async () => {
+  const real=globalThis.fetch;let requests=0;
+  globalThis.fetch=(async (url:unknown)=>{
+    if(!String(url).endsWith("/tokenize"))return new Response(null,{status:404});
+    requests++;return jsonResponse({tokens:[1]});
+  }) as typeof fetch;
+  try{
+    const c=await createTokenCounter("http://127.0.0.1:9/v1");
+    for(let i=0;i<4100;i++)await c.count(`entry-${i}`);
+    const before=requests; await c.count("entry-0"); assert.equal(requests,before+1);
+    const recent=requests; await c.count("entry-4099"); assert.equal(requests,recent);
+  }finally{globalThis.fetch=real;}
+});

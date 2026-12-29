@@ -19,7 +19,7 @@
 import readline from "node:readline";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { Agent } from "./agent/loop.ts";
+import { Agent, isToolEvent, type ToolEvent } from "./agent/loop.ts";
 import { clipboardImages, ImageQueue } from "./images.ts";
 import type { AgentEvent } from "./agent/loop.ts";
 import { AGENT_MODES, agentModeLabel, parseAgentMode } from "./agent/modes.ts";
@@ -61,6 +61,7 @@ export function createPrinter(): {
   let lineStart = true;
   /** Внутри служебной TOOL:-строки: содержимое подавляется до \n. */
   let suppressLine = false;
+  let fence: { marker: string; count: number } | undefined;
   /** Последний write — фрагмент без перевода строки. */
   let tailOpen = false;
 
@@ -111,12 +112,27 @@ export function createPrinter(): {
         lineStart = true;
         continue;
       }
-      // Начало строки: возможен маркер TOOL:.
-      if (streamBuf.startsWith("TOOL:")) {
+      // Fences are displayed verbatim. Keep only a potential opening/closing
+      // fence line buffered; ordinary token deltas still stream immediately.
+      if (/^ {0,3}(?:`{0,2}|~{0,2})$/.test(streamBuf)) break;
+      if (/^ {0,3}(?:`{3,}|~{3,})/.test(streamBuf)) {
+        const nl = streamBuf.indexOf("\n");
+        if (nl < 0) break;
+        const raw = streamBuf.slice(0, nl);
+        const boundary = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw)!;
+        const marker = boundary[1]![0]!, count = boundary[1]!.length;
+        if (!fence) fence = { marker, count };
+        else if (fence.marker === marker && count >= fence.count && !boundary[2]!.trim()) fence = undefined;
+        out += streamBuf.slice(0, nl + 1);
+        streamBuf = streamBuf.slice(nl + 1);
+        continue;
+      }
+      // Начало строки: возможен маркер TOOL:, but not inside examples.
+      if (!fence && streamBuf.startsWith("TOOL:")) {
         suppressLine = true;
         continue; // строка удержана в streamBuf до \n
       }
-      if (streamBuf.length < 5 && "TOOL:".startsWith(streamBuf)) break; // «T»…«TOOL» — держим
+      if (!fence && streamBuf.length < 5 && "TOOL:".startsWith(streamBuf)) break; // «T»…«TOOL» — держим
       const nl = streamBuf.indexOf("\n");
       if (nl < 0) {
         out += streamBuf; // настоящая дельта-печать (L09)
@@ -145,6 +161,7 @@ export function createPrinter(): {
     if (e.type === "tool_call" || e.type === "tool_result") {
       // Промежуточный текст отработал: следующий сегмент — новый ответ.
       streamedSegment = "";
+      fence = undefined;
     }
     if (e.type === "tool_call") process.stdout.write(`\n⚙ ${sanitizeExternal(e.name)}(${truncate(e.arguments, 160)})\n`);
     else if (e.type === "tool_result") {
@@ -175,6 +192,7 @@ export function createPrinter(): {
       streamedSegment = "";
       lineStart = true;
       suppressLine = false;
+      fence = undefined;
       tailOpen = false;
     },
     streamedText: () => streamedSegment,
@@ -243,32 +261,66 @@ async function main(): Promise<void> {
   const printer = createPrinter();
   const images = new ImageQueue();
   const jobs = new Jobs();
-  rl.once("close", () => { void jobs.close(); });
   let controller: AbortController | null = null;
   let busy = false;
+  const queuedLines: string[] = [];
+  let handlingLine = false;
+  let waitingConfirmation = false;
+  let explicitClose = false;
+  const closeInput = () => { explicitClose = true; queuedLines.length = 0; rl.close(); void jobs.close(); };
+  const terminate = (code: number) => {
+    process.exitCode = code;
+    controller?.abort();
+    closeInput();
+  };
 
   const interrupt = createSigintHandler({
     isBusy: () => busy,
     getController: () => controller,
-    close: () => rl.close(),
+    close: closeInput,
     exit: (code) => { process.exitCode = code; },
   });
   process.on("SIGINT", interrupt);
+  process.on("SIGTERM", () => terminate(143));
+  process.on("SIGHUP", () => terminate(129));
   rl.on("SIGINT", interrupt);
-
+  rl.once("close", () => {
+    // readline.close() alone leaves an open piped stdin referenced on Node.
+    // Release only our input handle; let current output and job cleanup drain.
+    process.stdin.pause();
+    if (!process.stdin.isTTY) process.stdin.destroy();
+    else process.stdin.unref?.();
+    if (explicitClose || !handlingLine) void jobs.close();
+  });
+  // readline.question receives the first line; a pipe can deliver subsequent
+  // lines while an asynchronous answer is in progress. Retain them in order.
+  rl.on("line", line => {
+    if (!process.stdin.isTTY && !waitingConfirmation && !explicitClose) queuedLines.push(line);
+  });
+  const dispatchLine = (line: string) => {
+    handlingLine = true;
+    void onLine(line).catch(error => { console.error(sanitizeExternal(String(error))); prompt(); });
+  };
   const prompt = () => {
-    // Пайп-stdin завершается после последней строки: на закрытом
-    // интерфейсе не спрашиваем повторно (иначе ERR_USE_AFTER_CLOSE).
-    if (rl.closed) return;
-    rl.question("ты > ", onLine);
+    handlingLine = false;
+    if (explicitClose) return;
+    if (queuedLines.length) {
+      handlingLine = true;
+      const line = queuedLines.shift()!;
+      process.stdout.write("ты > ");
+      queueMicrotask(() => { if (!explicitClose) dispatchLine(line); });
+      return;
+    }
+    if (rl.closed) { void jobs.close(); return; }
+    rl.question("ты > ", dispatchLine);
   };
 
-  let interrupted: { text: string; events: AgentEvent[] } | undefined;
+  let interrupted: { text: string; events: ToolEvent[]; imagesUnavailable: boolean } | undefined;
   async function onLine(line: string): Promise<void> {
     let text = line.trim();
     if (!text) return prompt();
     if (text === "/exit" || text === "/quit") {
-      rl.close();
+      closeInput();
       return;
     }
     if (text === "/reset") {
@@ -340,7 +392,8 @@ async function main(): Promise<void> {
     const checkpoint = resume ? interrupted!.events.slice() : [];
     if (resume) text = interrupted!.text;
     const attachments = resume ? [] : images.take();
-    interrupted = attachments.length ? undefined : { text, events: checkpoint.slice() };
+    const imagesUnavailable = resume && interrupted!.imagesUnavailable;
+    interrupted = { text, events: checkpoint.slice(), imagesUnavailable: imagesUnavailable || attachments.length > 0 };
     busy = true;
     controller = new AbortController();
     const agent = sessionAgent;
@@ -348,7 +401,7 @@ async function main(): Promise<void> {
     printer.resetSend();
     try {
       const before = agent.history.slice();
-      const answer = await agent.send(text, attachments, checkpoint).catch(error => {
+      const answer = await agent.send(text, attachments, checkpoint, imagesUnavailable).catch(error => {
         agent.history = before;
         throw error;
       });
@@ -392,10 +445,11 @@ async function main(): Promise<void> {
         console.log(`Подтверждение ${name} недоступно — ввод закрыт. Вызов отклонён.`);
         return Promise.resolve(false);
       }
-      return askPlain(rl, controller, name, redactSessionText(describeCall(name, args), secrets));
+      waitingConfirmation = true;
+      return askPlain(rl, controller, name, redactSessionText(describeCall(name, args), secrets)).finally(() => { waitingConfirmation = false; });
     }),
     onEvent: (event) => {
-      if (event.type === "tool_call" || event.type === "tool_result" || event.type === "tool_parse_error") interrupted?.events.push(event);
+      if (isToolEvent(event)) interrupted?.events.push(event);
       printer.printEvent(event.type === "tool_call" ? { ...event, arguments: redactSessionText(event.arguments, secrets) } : event);
     },
   });

@@ -998,6 +998,13 @@ test("TUI selects Chat Plus and opens the log of a background job", async () => 
     stdin.write(CTRL_P + "/jobs log\r");
     assert.ok(await waitForText(chunks, "Журнал фоновой задачи"));
     stdin.write("job-output-marker" + ENTER);
+    // The Windows supervisor can still be starting when the menu is opened.
+    // Reopen the log until the job reports its final status.
+    const deadline = Date.now() + 5000;
+    while (!plain(chunks.slice(beforeLog)).includes("код 0") && Date.now() < deadline) {
+      await tick(120);
+      stdin.write("/jobs log 1\r");
+    }
     assert.ok(await waitForText(chunks, "код 0"));
     assert.match(plain(chunks.slice(beforeLog)), /job-output-marker/);
   } finally {

@@ -165,6 +165,25 @@ export interface ResolvedSettings {
   icons: string;
 }
 
+/** Безопасное положительное целое из env/конфига. */
+function positiveInteger(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 const DEFAULT_URLS: Record<string, string> = {
   lmstudio: "http://127.0.0.1:1234/v1",
   "llama.cpp": "http://127.0.0.1:8080/v1",
@@ -195,6 +214,11 @@ export function resolveSettings(
   const ctxEnv = env["HARNESS_CTX"];
   const storeEnv = env["HARNESS_STORE"];
   const maxOutEnv = env["HARNESS_MAX_OUTPUT_TOKENS"];
+  const contextTokens = nonNegativeInteger(ctxEnv) ?? nonNegativeInteger(prov?.contextTokens ?? cfg.contextTokens);
+  const maxSteps = [env["HARNESS_MAX_STEPS"], cfg.maxSteps]
+    .map(positiveInteger)
+    .find((value) => value !== undefined && value <= 100);
+  const maxOutputTokens = positiveInteger(maxOutEnv) ?? positiveInteger(prov?.maxOutputTokens ?? cfg.maxOutputTokens);
   return {
     mode: parseAgentMode(env["HARNESS_MODE"]) ?? parseAgentMode(cfg.mode) ?? DEFAULT_AGENT_MODE,
     backend,
@@ -202,16 +226,16 @@ export function resolveSettings(
     model: env["HARNESS_MODEL"] ?? prov?.model ?? (prov ? undefined : cfg.model),
     // Ключ профиля изолирован: плоский cfg.apiKey не подмешивается (п.3).
     apiKey: env["HARNESS_API_KEY"] ?? (prov ? prov.apiKey : cfg.apiKey),
-    contextTokens: ctxEnv ? Number(ctxEnv) : (prov?.contextTokens ?? cfg.contextTokens),
+    contextTokens,
     reasoningExpanded: cfg.reasoningExpanded === true,
-    maxSteps: env["HARNESS_MAX_STEPS"] ? Number(env["HARNESS_MAX_STEPS"]) : cfg.maxSteps,
+    maxSteps,
     baseUrlSource,
     // Протокол API (спецификация Responses API): undefined/пустое — «auto».
     protocol: env["HARNESS_PROTOCOL"] ?? prov?.protocol ?? cfg.protocol ?? "auto",
     activeProvider,
     reasoningEffort: env["HARNESS_REASONING_EFFORT"] ?? prov?.reasoningEffort ?? cfg.reasoningEffort,
     store: storeEnv !== undefined ? storeEnv === "1" : (prov?.store ?? cfg.store),
-    maxOutputTokens: maxOutEnv ? Number(maxOutEnv) : (prov?.maxOutputTokens ?? cfg.maxOutputTokens),
+    maxOutputTokens,
     userAgent: env["HARNESS_USER_AGENT"] ?? cfg.userAgent,
     icons: resolveIconMode(env, cfg.icons),
   };
@@ -223,13 +247,16 @@ export function applySettingsToEnv(s: ResolvedSettings, env: Record<string, stri
   env["HARNESS_BASE_URL"] = s.baseUrl;
   if (s.model) env["HARNESS_MODEL"] = s.model;
   if (s.apiKey) env["HARNESS_API_KEY"] = s.apiKey;
-  if (s.contextTokens) env["HARNESS_CTX"] = String(s.contextTokens);
-  if (s.maxSteps) env["HARNESS_MAX_STEPS"] = String(s.maxSteps);
+  if (s.contextTokens !== undefined) env["HARNESS_CTX"] = String(s.contextTokens);
+  else delete env["HARNESS_CTX"];
+  if (s.maxSteps !== undefined) env["HARNESS_MAX_STEPS"] = String(s.maxSteps);
+  else delete env["HARNESS_MAX_STEPS"];
   // Протокол и опции Responses API ядро (resolve.ts) читает из env.
   env["HARNESS_PROTOCOL"] = s.protocol;
   if (s.reasoningEffort) env["HARNESS_REASONING_EFFORT"] = s.reasoningEffort;
   if (s.store !== undefined) env["HARNESS_STORE"] = s.store ? "1" : "0";
-  if (s.maxOutputTokens) env["HARNESS_MAX_OUTPUT_TOKENS"] = String(s.maxOutputTokens);
+  if (s.maxOutputTokens !== undefined) env["HARNESS_MAX_OUTPUT_TOKENS"] = String(s.maxOutputTokens);
+  else delete env["HARNESS_MAX_OUTPUT_TOKENS"];
   if (s.userAgent) env["HARNESS_USER_AGENT"] = s.userAgent;
   env["LIGHT_HARNESS_ICONS"] = s.icons;
 }

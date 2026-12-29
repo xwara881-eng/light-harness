@@ -3,10 +3,12 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Tool, ToolContext } from "../types.ts";
-import { safePath } from "./fs.ts";
+import { safePath, readBoundedText } from "./fs.ts";
 
 const MAX_FILES = 2000;
 const MAX_HITS = 100;
+const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_SCAN_BYTES = 64 * 1024 * 1024;
 const LINE_LIMIT = 300; // символов строки в выдаче
 
 export const searchFilesTool: Tool = {
@@ -29,17 +31,21 @@ export const searchFilesTool: Tool = {
     const needle = query.toLowerCase();
     const skip = new Set(["node_modules", ".git", "dist"]);
     const files: string[] = [];
+    let incomplete = false;
+    let skipped = 0;
+    let visited = 0;
 
     async function walk(dir: string): Promise<void> {
-      if (files.length >= MAX_FILES) return;
+      ctx.signal?.throwIfAborted();
+      if (files.length >= MAX_FILES || visited >= 20_000) { incomplete = true; return; }
       let entries;
       try {
         entries = await fs.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
+      } catch { incomplete = true; return; }
       for (const e of entries) {
-        if (files.length >= MAX_FILES) return;
+        ctx.signal?.throwIfAborted();
+      if (files.length >= MAX_FILES || visited >= 20_000) { incomplete = true; return; }
+        visited++;
         if (skip.has(e.name)) continue;
         const abs = path.join(dir, e.name);
         if (e.isDirectory()) await walk(abs);
@@ -49,14 +55,24 @@ export const searchFilesTool: Tool = {
     await walk(root);
 
     const hits: string[] = [];
+    let scannedBytes = 0;
     for (const file of files) {
-      if (hits.length >= MAX_HITS) break;
+      ctx.signal?.throwIfAborted();
+      if (hits.length >= MAX_HITS || scannedBytes >= MAX_SCAN_BYTES) { incomplete = true; break; }
       let text: string;
       try {
-        const buf = await fs.readFile(file);
-        text = buf.toString("utf8");
+        await safePath(ctx, file);
+        const allowance = Math.min(MAX_FILE_BYTES, MAX_SCAN_BYTES - scannedBytes);
+        const stat = await fs.stat(file);
+        if (!stat.isFile() || stat.size > allowance) { skipped++; continue; }
+        scannedBytes += stat.size; // charge failed/binary reads too
+        const read = await readBoundedText(file, ctx.signal, allowance);
+        text = read.text;
+        scannedBytes += Math.max(0, read.bytes - stat.size);
       } catch {
-        continue; // бинарники/ошибки доступа пропускаем
+        ctx.signal?.throwIfAborted();
+        skipped++;
+        continue;
       }
       if (!text.toLowerCase().includes(needle)) continue;
       const lines = text.split(/\r?\n/);
@@ -67,6 +83,10 @@ export const searchFilesTool: Tool = {
         }
       });
     }
-    return hits.length ? hits.join("\n") : `ничего не найдено по «${query}»`;
+    const body = hits.length ? hits.join("\n") : `ничего не найдено по «${query}»`;
+    const partial = skipped || incomplete || body.length > 3900;
+    if (!partial) return body;
+    const note = `\n…[поиск неполный: пропущено файлов ${skipped}; ограничения размера, доступа или числа записей; уточни путь/запрос]`;
+    return body.slice(0, 4000 - note.length) + note;
   },
 };

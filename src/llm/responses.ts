@@ -22,6 +22,7 @@ import type {
 import { parseSSE } from "./sse.ts";
 import { AccessDeniedError, providerHttpError } from "./protocol.ts";
 import { responsesUrl } from "./urls.ts";
+import { jsonRequest } from "./request-body.ts";
 
 export interface ResponsesOptions {
   /** Например https://api.openai.com/v1 (включая /v1) или http://host:port */
@@ -74,10 +75,11 @@ export function createResponsesProvider(opts: ResponsesOptions): Provider {
 
       const post = async (stream: boolean): Promise<Response> => {
         try {
+          const request = jsonRequest({ ...body, stream }, messages);
           return await fetch(url, {
+            ...request,
             method: "POST",
-            headers,
-            body: JSON.stringify({ ...body, stream }),
+            headers: request.headers ? { ...headers, ...request.headers } : headers,
             signal: opts2.signal,
           });
         } catch (err) {
@@ -183,6 +185,7 @@ function toResponsesTool(spec: ToolSpec): Record<string, unknown> {
 
 interface ResponsesOutputItem {
   type?: string;
+  status?: string;
   call_id?: string;
   name?: string;
   arguments?: unknown;
@@ -201,7 +204,7 @@ function collectOutput(
       for (const p of item.content ?? []) {
         if (p && p.type === "output_text" && typeof p.text === "string") content += p.text;
       }
-    } else if (item.type === "function_call") {
+    } else if (item.type === "function_call" && (!item.status || item.status === "completed")) {
       toolCalls.push({
         id: item.call_id ?? `call_${toolCalls.length}`,
         name: item.name ?? "",
@@ -227,18 +230,21 @@ async function parseResponsesJson(
     output?: ResponsesOutputItem[];
     usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
     status?: string;
+    error?: { code?: string; message?: string };
   };
   try {
     json = (await resp.json()) as typeof json;
   } catch {
     throw new Error(`сервер вернул не-JSON ответ от ${url}`);
   }
+  if (json.status === "failed") throw apiError(`Responses API: ${json.error?.code ?? "failed"}: ${json.error?.message ?? "ошибка"}`);
+  const incomplete = json.status !== undefined && json.status !== "completed";
   const { content, toolCalls, reasoning } = collectOutput(json.output);
   if (content) opts2.onText?.(content);
   return {
     content: content || null,
-    tool_calls: toolCalls,
-    finishReason: json.status ?? undefined,
+    tool_calls: incomplete ? [] : toolCalls,
+    finishReason: incomplete ? "length" : json.status ?? undefined,
     usage: json.usage
       ? {
           promptTokens: json.usage.input_tokens,
@@ -301,6 +307,8 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
   let finishReason: string | undefined;
   let finalOutput: ResponsesOutputItem[] | undefined;
   let sawDone = false;
+  let terminal = false;
+  let malformed = false;
   const argCalls: ArgCall[] = [];
   const argByKey = new Map<string, ArgCall>();
 
@@ -334,8 +342,10 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     try {
       ev = JSON.parse(msg.data);
     } catch {
+      malformed = true;
       continue;
     }
+    if (!ev || typeof ev !== "object" || Array.isArray(ev)) { malformed = true; continue; }
     const idxKey = ev.output_index !== undefined ? `idx_${ev.output_index}` : undefined;
     if (ev.type === "response.output_text.delta" && typeof ev.delta === "string") {
       content += ev.delta;
@@ -361,7 +371,8 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
     } else if (ev.type === "response.failed") {
       const e = ev.response?.error;
       throw apiError(`Responses API: ${e?.code ?? "response.failed"}${e?.message ? `: ${e.message}` : ""}`);
-    } else if (ev.type === "response.completed" || ev.type === "response.done") {
+    } else if (["response.completed", "response.done", "response.incomplete", "response.cancelled"].includes(ev.type ?? "")) {
+      terminal = true;
       sawDone = true;
       const r = ev.response ?? {};
       finalOutput = r.output;
@@ -371,13 +382,16 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
           completionTokens: r.usage.output_tokens,
           totalTokens: r.usage.total_tokens,
         };
-      finishReason = r.status ?? finishReason;
+      finishReason = ev.type === "response.incomplete" || ev.type === "response.cancelled" || (r.status && r.status !== "completed")
+        ? "length" : r.status ?? finishReason;
+      // A terminal response is authoritative; some servers keep SSE alive.
+      break;
     }
   }
 
-  if (!sawDone) {
+  if (!sawDone || !terminal || malformed) {
     // Обрыв без response.completed: tool-calls могут быть неполными — не выполняем.
-    return { content: content || null, tool_calls: [], finishReason: finishReason ?? "length", usage };
+    return { content: content || null, tool_calls: [], finishReason: "length", usage };
   }
 
   const { content: finalText, toolCalls, reasoning } = collectOutput(finalOutput);
@@ -397,7 +411,7 @@ async function streamResponses(body: ReadableStream<Uint8Array>, opts2: ChatOpti
   }
   return {
     content: content || null,
-    tool_calls: toolCalls,
+    tool_calls: finishReason === "length" ? [] : toolCalls,
     finishReason,
     usage,
     reasoning: reasoning || undefined,

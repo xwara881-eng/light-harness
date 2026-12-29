@@ -1,9 +1,11 @@
 // Запуск shell-команд с таймаутом, лимитом вывода и отменой по AbortSignal.
 // Используют spawn (не exec), чтобы при отмене/таймауте убивать процесс,
-// а не оставлять фоновых детей: на Windows снимается всё дерево taskkill /T.
+// а не оставлять фоновых детей: на Windows дерево принадлежит Job Object.
 
 import { spawn } from "node:child_process";
+import path from "node:path";
 import type { Tool, ToolContext } from "../types.ts";
+import { windowsJobArgs } from "./windows-job.ts";
 
 const TIMEOUT_MS = 20_000;
 const MAX_OUTPUT = 20_000; // символов
@@ -55,42 +57,38 @@ export function decodeOutput(buf: Buffer): string {
 
 export function spawnWorkspaceShell(command: string, cwd?: string) {
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !["HARNESS_API_KEY", "BRAVE_SEARCH_API_KEY"].includes(name.toUpperCase())));
-  return spawn(command, {
+    .filter(([name]) => !["HARNESS_API_KEY", "BRAVE_SEARCH_API_KEY", "LIGHT_HARNESS_JOB_COMMAND"].includes(name.toUpperCase())));
+  if (process.platform === "win32") {
+    const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const child = spawn(powershell, windowsJobArgs, {
+      cwd, env: { ...env, LIGHT_HARNESS_JOB_COMMAND: command }, windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    child.stdin.on("error", () => {}); // The supervisor can exit before a pipe is closed.
+    return child;
+  }
+  const child = spawn(command, {
     cwd,
     env,
     shell: true,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
-    // Give POSIX shells their own process group so cancellation reaches children.
-    detached: process.platform !== "win32",
+    detached: true,
   });
+  child.once("exit", () => stopWorkspaceShell(child));
+  return child;
 }
 
 export function stopWorkspaceShell(child: ReturnType<typeof spawnWorkspaceShell>): void {
   const pid = child.pid;
   if (pid === undefined) return;
-  const killShell = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-  };
   if (process.platform === "win32") {
-    const kill = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    const timer = setTimeout(() => { kill.kill(); }, 4_000);
-    kill.once("error", () => {
-      clearTimeout(timer);
-      killShell();
-    });
-    kill.once("exit", (code) => {
-      clearTimeout(timer);
-      if (code !== 0) killShell();
-    });
-  } else {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      killShell();
-    }
+    // Killing the wrapper closes the job handle in the kernel.
+    child.kill("SIGKILL");
+    return;
   }
+  try { process.kill(-pid, "SIGKILL"); }
+  catch { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
 }
 
 export const runShellTool: Tool = {

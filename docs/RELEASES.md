@@ -2,7 +2,7 @@
 
 | Редакция | Выпуск | Команда | Для чего подходит |
 |---|---|---|---|
-| Light Harness | [1.0.0-rc.5](https://github.com/xwara881-eng/light-harness/releases) | `light-harness` | Меню выбора, веб-поиск по первоисточникам и диалоги с изображениями |
+| Light Harness | [1.0.0-rc.6](https://github.com/xwara881-eng/light-harness/releases) | `light-harness` | Меню выбора, веб-поиск по первоисточникам и диалоги с изображениями |
 | Light Harness Legacy | [1.0.4](https://github.com/xwara881-eng/light-harness/releases/tag/legacy-v1.0.4) | `light-harness-legacy` | Стабильная редакция с пятью инструментами и отдельной конфигурацией |
 
 Обе редакции требуют Node.js **23.6 или новее**. Загрузите ZIP нужной редакции со страницы релизов. В PowerShell контрольную сумму можно вычислить командой `Get-FileHash -Algorithm SHA256 <путь-к-ZIP>` и сверить с соседним файлом `.sha256`.
@@ -34,3 +34,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 Исходники Light Harness находятся в ветке `main`, [исходники Legacy — в ветке `legacy`](https://github.com/xwara881-eng/light-harness/tree/legacy). Команда `npm test` запускает тесты соответствующей редакции из её исходников. Информация о выпуске находится в `CHANGELOG.md` для каждой ветки.
 
 Архив Light Harness содержит приложение и скрипты установки. Для Legacy также доступен отдельный архив с исходниками и тестами.
+
+Проверка обновления на Windows устанавливает архив RC.4, сохраняет сессию этой версией и открывает её из установленного RC.6. Из исходников запустите `powershell -NoProfile -File scripts/package.ps1`, затем `powershell -NoProfile -File scripts/test-install.ps1`.

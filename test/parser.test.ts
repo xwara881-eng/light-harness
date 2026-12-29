@@ -116,3 +116,12 @@ test("parseTextToolCalls: битая маркерная строка игнор�
   assert.deepEqual(parseTextToolCalls('TOOL:{сломанный json'), []);
   assert.deepEqual(parseTextToolCalls("TOOL:"), []);
 });
+test("textual TOOL examples inside fenced or indented Markdown are not commands",()=>{
+  const example='TOOL:{"name":"write_file","arguments":{"path":"demo.txt","content":"example"}}';
+  assert.deepEqual(parseTextToolCalls('```json\n'+example+'\n```'),[]);
+  assert.deepEqual(parseTextToolCalls('~~~text\n'+example+'\n~~~'),[]);
+  assert.deepEqual(parseTextToolCalls('    '+example),[]);
+  assert.deepEqual(parseTextToolCalls('```\n'+example+'\n'),[]);
+  const real='TOOL:{"name":"read_file","arguments":{"path":"real.txt"}}';
+  assert.deepEqual(parseTextToolCalls('````\n```\n'+example+'\n````\n'+real),[{name:"read_file",arguments:{path:"real.txt"}}]);
+});

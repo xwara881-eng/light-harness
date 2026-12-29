@@ -22,6 +22,7 @@ interface Job {
 export class Jobs {
   private nextId = 1;
   private jobs = new Map<number, Job>();
+  private closing?: Promise<void>;
 
   list() {
     return [...this.jobs.values()].map(({ id, command, cwd, status, finished, stopping }) => ({
@@ -54,6 +55,7 @@ export class Jobs {
   }
 
   private start(command: string, cwd: string): string {
+    if (this.closing) return "Фоновые задачи завершаются.";
     if (this.jobs.size >= MAX_JOBS) {
       const oldest = [...this.jobs.values()].find((job) => job.finished);
       if (!oldest) return `Уже запущено ${MAX_JOBS} задач. Остановите одну перед запуском следующей.`;
@@ -96,9 +98,11 @@ export class Jobs {
     stopWorkspaceShell(job.child);
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     const active = [...this.jobs.values()].filter((job) => !job.finished);
     for (const job of active) this.stop(job);
-    await Promise.all(active.map((job) => job.closed));
+    this.closing = Promise.all(active.map((job) => job.closed)).then(() => {});
+    return this.closing;
   }
 }

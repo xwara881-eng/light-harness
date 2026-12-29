@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { builtinTools, findTool, toolSpecs } from "../src/tools/registry.ts";
 import { editFileTool, readFileTool, writeFileTool } from "../src/tools/fs.ts";
 import { runShellTool } from "../src/tools/shell.ts";
@@ -33,25 +32,12 @@ test("стартовый ввод (системный промпт + опред�
 });
 
 function pidExists(pid: number): boolean {
-  if (process.platform === "win32") {
-    // Независимо от локали: разбираем CSV-строки «"имя","pid",…». Сообщение
-    // «нет задач» печатается на языке терминала (на русской Windows —
-    // «Информация: Нет задач…»), поэтому текстовый regex «No tasks» давал
-    // ложное «процесс жив». CSV-строка с совпадающим pid = процесс существует.
-    const r = spawnSync("tasklist", ["/fi", `PID eq ${pid}`, "/fo", "CSV", "/nh"], {
-      encoding: "utf8",
-    });
-    const out = (r.stdout ?? "").trim();
-    return out.split(/\r?\n/).some((line) => {
-      const m = /^"[^"]*","(\d+)"/.exec(line);
-      return m !== null && Number(m[1]) === pid;
-    });
-  }
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
   }
 }
 
@@ -320,4 +306,26 @@ test("decodeOutput: UTF-8 как есть; cp1251 и cp866 на русской W
     }
     assert.equal(decodeOutput(Buffer.from(bytes)), "Привет");
   }
+});
+
+test("file read/edit rejects oversized and non-text files without loading them", async()=>{
+  const {truncateSync,rmSync}=await import("node:fs");
+  const cwd=tmpCwd();try{
+    const big=path.join(cwd,"large.txt");writeFileSync(big,"start");truncateSync(big,17*1024*1024);
+    await assert.rejects(readFileTool.execute({path:"large.txt"},{cwd}),/16 МиБ/);
+    await assert.rejects(editFileTool.execute({path:"large.txt",old_text:"start",new_text:"lost"},{cwd}),/16 МиБ/);
+    writeFileSync(path.join(cwd,"data.bin"),Buffer.from([1,0,2]));
+    await assert.rejects(readFileTool.execute({path:"data.bin"},{cwd}),/текстов/);
+  }finally{rmSync(cwd,{recursive:true,force:true});}
+});
+
+test("search skips oversized files explicitly instead of claiming complete results",async()=>{
+  const {truncateSync,rmSync}=await import("node:fs");const {searchFilesTool}=await import("../src/tools/search.ts");
+  const cwd=tmpCwd();try{
+    const big=path.join(cwd,"large.txt");writeFileSync(big,"needle");truncateSync(big,5*1024*1024);
+    writeFileSync(path.join(cwd,"small.txt"),"needle safe");
+    const out=await searchFilesTool.execute({query:"needle"},{cwd});
+    assert.match(out,/small\.txt:1: needle safe/);assert.match(out,/пропущен/);assert.doesNotMatch(out,/large\.txt:1:/);
+    const none=await searchFilesTool.execute({query:"missing"},{cwd});assert.match(none,/пропущен/);
+  }finally{rmSync(cwd,{recursive:true,force:true});}
 });

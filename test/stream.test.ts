@@ -52,3 +52,18 @@ test("\\r\\n, разорванный между чанками, тоже нор�
   const msgs = await collect(streamOf(['data: {"a":1}\r', '\n\r\ndata: [DONE]\r\n\r\n']));
   assert.deepEqual(msgs, [{ data: '{"a":1}' }, { data: "[DONE]" }]);
 });
+test("CR-only SSE and mixed line endings work across chunk boundaries", async () => {
+  const msgs = await collect(streamOf(['data: one\r', '\rdata: two\r\n', '\rdata: three\n\n']));
+  assert.deepEqual(msgs, [{ data: "one" }, { data: "two" }, { data: "three" }]);
+});
+
+test("stopping after terminal SSE event cancels an open body", async () => {
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); },
+    cancel() { cancelled = true; },
+  });
+  for await (const event of parseSSE(stream)) { assert.equal(event.data, "[DONE]"); break; }
+  assert.equal(cancelled, true);
+  assert.equal(stream.locked, false);
+});

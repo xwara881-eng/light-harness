@@ -44,6 +44,7 @@ export interface SearchFreshness {
   since: string;
   newestFirst?: boolean;
   catalog?: { ceiling: number; denseOnly: boolean };
+  inheritedQuestion?: string;
 }
 
 export interface ToolContext {
@@ -52,6 +53,8 @@ export interface ToolContext {
   /** Сигнал отмены: инструменты обязаны его уважать (run_shell убивает процесс). */
   signal?: AbortSignal;
   searchFreshness?: SearchFreshness;
+  /** Research keeps a bounded source extract outside the tool message. */
+  fullWebResult?: boolean;
   onShellExit?: (code: number | null) => void;
 }
 

@@ -48,6 +48,7 @@ public static class HarnessConPty {
     }
     [DllImport("kernel32", SetLastError=true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, IntPtr attr, int size);
     [DllImport("kernel32")] static extern int CreatePseudoConsole(Coord size, IntPtr input, IntPtr output, int flags, out IntPtr console);
+    [DllImport("kernel32")] static extern int ResizePseudoConsole(IntPtr console, Coord size);
     [DllImport("kernel32")] static extern void ClosePseudoConsole(IntPtr console);
     [DllImport("kernel32", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr bytes);
@@ -126,6 +127,15 @@ public static class HarnessConPty {
                 WaitFor(text, folder);
                 WaitFor(text, "403/13.1K");
             }
+            string[] modes = { "minimal", "high", "chat-plus", "normal" };
+            string[] labels = { "Minimal", "High", "Chat Plus", "Normal" };
+            for (int i = 0; i < 16; i++) {
+                lock (text) text.Clear();
+                Marshal.ThrowExceptionForHR(ResizePseudoConsole(console, new Coord((short)(cols + i % 3 * 6), (short)(rows + i % 4))));
+                int mode = i % modes.Length;
+                Send(input, "/mode " + modes[mode] + "\r");
+                WaitFor(text, labels[mode]);
+            }
             Send(input, "/model\r");
             WaitFor(text, "Select model");
             Send(input, "\u001b[4~\r"); // End, Enter: Add provider
@@ -147,7 +157,7 @@ public static class HarnessConPty {
             uint exitCode;
             Check(GetExitCodeProcess(process.Process, out exitCode));
             if (exitCode != 0) throw new Exception("ConPTY client exit code: " + exitCode);
-            return cols + "x" + rows + ": start, generate, provider Esc after invalid URL, command palette, /exit passed"
+            return cols + "x" + rows + ": start, generate, 16 mode changes with resizes, provider Esc, command palette, /exit passed"
                 + (homeWorkspace ? "; home folder icon and full path on both screens passed" : "");
         } finally {
             if (process.Process != IntPtr.Zero && WaitForSingleObject(process.Process, 0) != 0) {

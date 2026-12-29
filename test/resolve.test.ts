@@ -133,6 +133,26 @@ test("resolveProviderFromEnv: явный HARNESS_MODEL и HARNESS_CTX имеют
   }
 });
 
+test("resolveProviderFromEnv: невалидные числовые env не попадают в provider options", async () => {
+  const resolved = await resolveProviderFromEnv({
+    HARNESS_PROVIDER: "openai",
+    HARNESS_BASE_URL: "https://api.example.test/v1",
+    HARNESS_MODEL: "test-model",
+    HARNESS_CTX: "NaN",
+    HARNESS_MAX_OUTPUT_TOKENS: "Infinity",
+  } as NodeJS.ProcessEnv);
+  assert.equal(resolved.contextTokens, undefined);
+  assert.equal(resolved.generationReserve, undefined);
+
+  const zero = await resolveProviderFromEnv({
+    HARNESS_PROVIDER: "openai",
+    HARNESS_BASE_URL: "https://api.example.test/v1",
+    HARNESS_MODEL: "test-model",
+    HARNESS_CTX: "0",
+  } as NodeJS.ProcessEnv);
+  assert.equal(zero.contextTokens, 0);
+});
+
 test("resolveProviderFromEnv: mock по умолчанию не трогает сеть", async () => {
   const stub = stubFetch({});
   try {

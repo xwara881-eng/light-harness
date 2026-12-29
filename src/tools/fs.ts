@@ -4,7 +4,7 @@
 // (deepest существующий предок разрешается через realpath), поэтому ссылка
 // внутри workspace, ведущая наружу, отклоняется.
 
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import type { Tool, ToolContext } from "../types.ts";
 
@@ -85,6 +85,41 @@ export async function safePath(ctx: ToolContext, p: unknown): Promise<string> {
   return abs;
 }
 
+export const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
+
+/** Read bounded regular UTF-8 files only, even if a file grows after stat. */
+export async function readBoundedText(abs: string, signal?: AbortSignal, maxBytes = MAX_TEXT_FILE_BYTES): Promise<{text: string; bytes: number}> {
+  const tooLarge = () => new Error(`Файл больше ${Math.floor(maxBytes / (1024*1024))} МиБ; используй ограниченное чтение другим инструментом.`);
+  signal?.throwIfAborted();
+  const initial = await fs.stat(abs);
+  if (!initial.isFile()) throw new Error("ожидался обычный текстовый файл");
+  if (initial.size > maxBytes) throw tooLarge();
+  const handle = await fs.open(abs, constants.O_RDONLY | (process.platform !== "win32" ? constants.O_NONBLOCK : 0));
+  try {
+    const actual = await handle.stat();
+    if (!actual.isFile()) throw new Error("ожидался обычный текстовый файл");
+    if (actual.size > maxBytes) throw tooLarge();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      signal?.throwIfAborted();
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes - total + 1));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (!bytesRead) break;
+      total += bytesRead;
+      if (total > maxBytes) throw tooLarge();
+      const part = chunk.subarray(0, bytesRead);
+      if (part.includes(0)) throw new Error("ожидался текстовый UTF-8 файл, обнаружены бинарные данные");
+      chunks.push(part);
+    }
+    signal?.throwIfAborted();
+    let text: string;
+    try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks, total)); }
+    catch { throw new Error("ожидался текстовый UTF-8 файл, кодировка не поддерживается"); }
+    return {text, bytes:total};
+  } finally { await handle.close(); }
+}
+
 export const readFileTool: Tool = {
   spec: {
     name: "read_file",
@@ -102,7 +137,7 @@ export const readFileTool: Tool = {
   },
   async execute(args, ctx) {
     const abs = await safePath(ctx, args["path"]);
-    const text = await fs.readFile(abs, "utf8");
+    const { text } = await readBoundedText(abs, ctx.signal);
     if (!text) return "(пустой файл)";
     const lines = text.split("\n");
     const offsetRaw = args["offset"];
@@ -190,7 +225,9 @@ export const writeFileTool: Tool = {
     const abs = await safePath(ctx, args["path"]);
     const content = args["content"];
     if (typeof content !== "string") throw new Error("нужен строковый content");
+    ctx.signal?.throwIfAborted();
     await fs.mkdir(path.dirname(abs), { recursive: true });
+    ctx.signal?.throwIfAborted();
     await fs.writeFile(abs, content, "utf8");
     return `записано ${content.length} символов в ${args["path"]}`;
   },
@@ -216,7 +253,7 @@ export const editFileTool: Tool = {
     const newText = args["new_text"];
     if (typeof oldText !== "string" || !oldText) throw new Error("нужен непустой old_text");
     if (typeof newText !== "string") throw new Error("нужен строковый new_text");
-    const text = await fs.readFile(abs, "utf8");
+    const { text } = await readBoundedText(abs, ctx.signal);
     let count = 0;
     let idx = text.indexOf(oldText);
     while (idx !== -1) {
@@ -231,6 +268,7 @@ export const editFileTool: Tool = {
     }
     // Функция-replacer: newText вставляется дословно, без интерпретации
     // спецпоследовательностей $&, $1, $`, $' и $$ в String.replace.
+    ctx.signal?.throwIfAborted();
     await fs.writeFile(abs, text.replace(oldText, () => newText), "utf8");
     return `изменено: ${args["path"]} (заменено 1 вхождение)`;
   },

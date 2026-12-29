@@ -6,10 +6,10 @@ import {
 import path from "node:path";
 import type { ChatMessage } from "../types.ts";
 import { withoutImages } from "../images.ts";
-import type { AgentEvent } from "../agent/loop.ts";
+import type { AgentEvent, ToolEvent } from "../agent/loop.ts";
 import { configPath } from "./config.ts";
 
-export type TurnEvent = Extract<AgentEvent, { type: "text_delta" | "tool_call" | "tool_result" | "tool_parse_error" | "reasoning" }>;
+export type TurnEvent = ToolEvent | Extract<AgentEvent, { type: "text_delta" | "reasoning" }>;
 
 export interface SessionTurn {
   prompt: string;
@@ -17,6 +17,7 @@ export interface SessionTurn {
   state: "running" | "done" | "interrupted" | "error";
   note?: string;
   resumable?: boolean;
+  resumePrompt?: string;
 }
 
 interface SessionHeader {
@@ -62,8 +63,11 @@ function isEvent(event: unknown): event is TurnEvent {
   switch (event.type) {
     case "text_delta":
     case "reasoning": return typeof event.text === "string";
-    case "tool_call": return typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string";
-    case "tool_result": return typeof event.id === "string" && typeof event.name === "string" && typeof event.ok === "boolean" && typeof event.result === "string";
+    case "tool_call": return typeof event.id === "string" && typeof event.name === "string" && typeof event.arguments === "string"
+      && (event.tracked === undefined || typeof event.tracked === "boolean");
+    case "tool_started": return typeof event.id === "string" && typeof event.key === "string" && /^[a-f0-9]{64}$/.test(event.key);
+    case "tool_result": return typeof event.id === "string" && typeof event.name === "string" && typeof event.ok === "boolean" && typeof event.result === "string"
+      && (event.webEvidence === undefined || typeof event.webEvidence === "string");
     case "tool_parse_error": return typeof event.name === "string" && typeof event.error === "string";
     default: return false;
   }
@@ -72,6 +76,7 @@ function isEvent(event: unknown): event is TurnEvent {
 function isTurn(value: unknown): value is SessionTurn {
   return isObject(value) && typeof value.prompt === "string"
     && (value.resumable === undefined || typeof value.resumable === "boolean")
+    && (value.resumePrompt === undefined || typeof value.resumePrompt === "string")
     && ["running", "done", "interrupted", "error"].includes(String(value.state))
     && (value.note === undefined || typeof value.note === "string")
     && Array.isArray(value.events) && value.events.every(isEvent);
@@ -188,7 +193,7 @@ export class SessionStore {
       id: session.id, title: redactSessionText(session.title, secrets), updated: Date.now(),
       revision: session.revision + 1,
     };
-    const textFields = new Set(["content", "arguments", "prompt", "text", "result", "note", "error"]);
+    const textFields = new Set(["content", "arguments", "prompt", "resumePrompt", "text", "result", "webEvidence", "note", "error"]);
     const body = JSON.stringify({ version: 1, context: session.context.map(withoutImages), turns: session.turns },
       (key, value: unknown) => typeof value === "string" && textFields.has(key) ? redactSessionText(value, secrets) : value,
     );

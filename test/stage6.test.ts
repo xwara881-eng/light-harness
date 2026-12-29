@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Agent } from "../src/agent/loop.ts";
+import { createMockProvider, toolCallResponse, textResponse } from "../src/llm/mock.ts";
 import { currentSearchArgs, searchFreshness } from "../src/agent/freshness.ts";
 import { AGENT_MODES, systemPromptForMode } from "../src/agent/modes.ts";
 import { loadedContextTokens, loadedModelIds, listModels } from "../src/llm/resolve.ts";
@@ -295,8 +296,9 @@ test("High opens search results when a model keeps refining the query or answers
     confirm: async (name, args) => { assert.equal(name, "web_search"); confirmed.push(JSON.parse(args).url ?? JSON.parse(args).query); return true; },
     onEvent: event => { if (event.type === "text_delta") streamed.push(event.text); },
   });
-  const answer = await agent.send("Найди в интернете ответы и открой 2 первоисточника Example.");
-  assert.deepEqual(executed, ["first query", first, second]);
+  const question = "Найди в интернете ответы и открой 2 первоисточника Example.";
+  const answer = await agent.send(question);
+  assert.deepEqual(executed, [question, first, second]);
   assert.deepEqual(confirmed, executed);
   assert.deepEqual(streamed, [answer]);
   assert.match(answer, /^Verified from /);
@@ -352,7 +354,7 @@ test("High retries an empty reply without tools and reports the sources if it st
   assert.equal(requests, 3);
 });
 
-test("Chat Plus requires an actual search before claiming to verify sources", async () => {
+test("Chat Plus falls back to the original search and reports when it finds no sources", async () => {
   const web = builtinTools().find((tool) => tool.spec.name === "web_search")!;
   const choices: Array<string | undefined> = [];
   const events: string[] = [];
@@ -363,11 +365,14 @@ test("Chat Plus requires an actual search before claiming to verify sources", as
       options?.onText?.("Непроверенный адрес");
       return { content: "Непроверенный адрес", tool_calls: [] };
     },
-  }, [web], { mode: "chat-plus", onEvent: (event) => { if (event.type === "text_delta") events.push(event.text); } });
+  }, [{ ...web, async execute(args) {
+    assert.equal(args.query, "Найди первоисточник NASA о Спутнике-1.");
+    throw new Error("offline fixture");
+  } }], { mode: "chat-plus", onEvent: (event) => { if (event.type === "text_delta") events.push(event.text); } });
   assert.match(await agent.send("Найди первоисточник NASA о Спутнике-1."), /Источники не проверены/);
-  assert.deepEqual(events, []);
+  assert.deepEqual(events, ["Непроверенный адрес"]);
   await agent.send("Без поиска: объясни запуск спутника.");
-  assert.deepEqual(choices, ["required", undefined]);
+  assert.deepEqual(choices, ["required", undefined, undefined]);
 });
 
 test("Chat Plus starts with a current shortlist and keeps the size cap on a freshness follow-up", async () => {
@@ -456,4 +461,33 @@ test("LM Studio only labels an explicitly loaded instance", async (t) => {
   assert.equal(await loadedContextTokens("http://127.0.0.1:1234/v1", undefined, "loaded"), 12032);
   assert.equal(await loadedContextTokens("http://127.0.0.1:1234/v1", undefined, "missing"), undefined);
   assert.equal(await loadedContextTokens("http://127.0.0.1:1234/v1", undefined, "available"), undefined);
+});
+
+test("follow-up 'поновее' keeps the user's historical year, not a current rolling catalog", async () => {
+  const web = builtinTools().find(tool => tool.spec.name === "web_search")!;
+  const original = "Найди в интернете лучшие dense модели до 4B за 2025 год";
+  const followup = "А есть ещё поновее?";
+  const searches:string[] = [];
+  let n=0;
+  const agent = new Agent({ name:"test", async chat(_messages,_specs) {
+    return n++ %2 === 0 ? {content:null, tool_calls:[{id:`q${n}`,name:"web_search",arguments:{query:"latest dense models 2026"}}]} : {content:"Ответ",tool_calls:[]};
+  }}, [{...web, async execute(args,ctx) {
+    assert.equal(ctx.searchFreshness,undefined);
+    assert.equal(args.source,"web");
+    searches.push(String(args.query)); return "catalog evidence";
+  }}],{mode:"chat-plus"});
+  await agent.send(original);
+  await agent.send(followup);
+  assert.equal(searches.length,2);
+  assert.match(searches[1]!,/2025/);
+  assert.match(searches[1]!,/4B/);
+  assert.match(searches[1]!,/поновее/);
+  assert.equal(searchFreshness(followup,original,"2026-12-29"),undefined);
+});
+
+test("nonempty uncited research answer exposes actual read URLs without inventing attribution",async()=>{
+  const url="https://example.org/verified";const web=builtinTools().find(t=>t.spec.name==="web_search")!;
+  const agent=new Agent(createMockProvider([toolCallResponse("web_search",{url}),textResponse("Материал изучен.")]),[{...web,async execute(){return `Источник: ${url}\nReal source details`;}}],{mode:"chat-plus",maxSteps:2});
+  const answer=await agent.send(`Открой ${url}`);
+  assert.match(answer,/нет полных ссылок/);assert.match(answer,/Прочитанные страницы[\s\S]*https:\/\/example\.org\/verified/);
 });

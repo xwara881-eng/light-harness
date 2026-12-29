@@ -281,7 +281,11 @@ export async function resolveProviderFromEnv(env: NodeJS.ProcessEnv = process.en
     ? await createTokenCounter(baseUrl, apiKey)
     : heuristicCounter();
   // Размер контекста: HARNESS_CTX > /api/v1/models (lmstudio) > без ограничения.
-  let contextTokens = env["HARNESS_CTX"] ? Number(env["HARNESS_CTX"]) : undefined;
+  const contextEnv = env["HARNESS_CTX"];
+  const parsedContext = contextEnv === undefined || contextEnv.trim() === "" ? undefined : Number(contextEnv);
+  let contextTokens = parsedContext !== undefined && Number.isSafeInteger(parsedContext) && parsedContext >= 0
+    ? parsedContext
+    : undefined;
   if (contextTokens === undefined && (kind === "lmstudio" || kind === "openai") && isLocalBaseUrl(baseUrl)) {
     // /api/v1/models — служебный эндпоинт LM Studio; облачным провайдерам не шлём (пункт 7).
     contextTokens = await loadedContextTokens(baseUrl, apiKey, model);

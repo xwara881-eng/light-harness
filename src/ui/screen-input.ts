@@ -457,6 +457,8 @@ export class ScreenInput {
     this.stdin.pipe(this.filter);
     readline.emitKeypressEvents(this.filter);
     this.filter.on("keypress", this.onKey);
+    this.stdin.once("end", this.opts.onEof);
+    this.stdin.once("close", this.opts.onEof);
     this.stdin.setRawMode?.(true);
     if (this.stdout.isTTY) this.stdout.write("\x1b[?2004h");
     this.stdout.on?.("resize", this.onResize);
@@ -466,12 +468,14 @@ export class ScreenInput {
   stop(): void {
     if (!this.started) return;
     this.started = false;
-    this.filter?.removeAllListeners();
     if (this.filter) {
       this.stdin.unpipe(this.filter);
+      this.filter.removeAllListeners();
       this.filter.dispose();
     }
     this.filter = null;
+    this.stdin.off("end", this.opts.onEof);
+    this.stdin.off("close", this.opts.onEof);
     this.stdin.setRawMode?.(false);
     if (this.stdout.isTTY) this.stdout.write("\x1b[?2004l");
     this.stdout.off?.("resize", this.onResize);

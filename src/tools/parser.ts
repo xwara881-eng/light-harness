@@ -59,7 +59,16 @@ export function parseTextToolCalls(content: string | null): Array<{ name: string
   if (!content) return [];
   const out: Array<{ name: string; arguments: unknown }> = [];
   const seen = new Set<string>();
+  let fence: { marker: string; count: number } | undefined;
   for (const rawLine of content.split(/\r?\n/)) {
+    const boundary = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+    if (boundary) {
+      const marker = boundary[1]![0]!, count = boundary[1]!.length;
+      if (!fence) fence = { marker, count };
+      else if (fence.marker === marker && count >= fence.count && !boundary[2]!.trim()) fence = undefined;
+      continue;
+    }
+    if (fence || /^(?: {4}|\t)/.test(rawLine)) continue;
     const line = rawLine.trim();
     if (!line.startsWith(TEXT_TOOL_MARKER)) continue;
     const rest = line.slice(TEXT_TOOL_MARKER.length).trim();

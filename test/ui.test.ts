@@ -312,6 +312,35 @@ test("config: round-trip и приоритет env над конфигом", () 
     // L11: maxSteps — env приоритетнее конфига.
     assert.equal(resolveSettings({ maxSteps: 7 }, {}).maxSteps, 7);
     assert.equal(resolveSettings({ maxSteps: 7 }, { HARNESS_MAX_STEPS: "3" }).maxSteps, 3);
+
+    // Numeric env overrides must not pass NaN, fractional or non-positive
+    // limits into the agent/provider. Invalid env values fall back to config.
+    const invalid = {
+      HARNESS_CTX: "NaN",
+      HARNESS_MAX_STEPS: "0",
+      HARNESS_MAX_OUTPUT_TOKENS: "-2",
+    };
+    const safe = resolveSettings({ contextTokens: 4096, maxSteps: 7, maxOutputTokens: 512 }, invalid);
+    assert.equal(safe.contextTokens, 4096);
+    assert.equal(safe.maxSteps, 7);
+    assert.equal(safe.maxOutputTokens, 512);
+
+    const malformed = {
+      HARNESS_CTX: "abc",
+      HARNESS_MAX_STEPS: "1.5",
+      HARNESS_MAX_OUTPUT_TOKENS: "Infinity",
+    };
+    const defaults = resolveSettings({}, malformed);
+    assert.equal(defaults.contextTokens, undefined);
+    assert.equal(defaults.maxSteps, undefined);
+    assert.equal(defaults.maxOutputTokens, undefined);
+    applySettingsToEnv(defaults, malformed);
+    assert.equal(malformed.HARNESS_CTX, undefined);
+    assert.equal(malformed.HARNESS_MAX_STEPS, undefined);
+    assert.equal(malformed.HARNESS_MAX_OUTPUT_TOKENS, undefined);
+
+    assert.equal(resolveSettings({}, { HARNESS_CTX: "0" }).contextTokens, 0);
+    assert.equal(resolveSettings({}, { HARNESS_MAX_STEPS: "101" }).maxSteps, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

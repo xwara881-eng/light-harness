@@ -450,3 +450,25 @@ test("Chat Completions: реальный локальный сервер — н�
     server.close();
   }
 });
+test("missing SSE terminal marker stays incomplete even if last choice said stop", async () => {
+  const stub = stubFetch(() => sseResponse(['data: {"choices":[{"delta":{"content":"TOOL:{\\"name\\":\\"write_file\\",\\"arguments\\":{\\"path\\":\\"a.txt\\",\\"content\\":\\"x\\"}}"},"finish_reason":"stop"}]}\n\n']));
+  try {
+    const provider = createOpenAICompatProvider({ baseUrl: "http://127.0.0.1:1", model: "m" });
+    const res = await provider.chat(MESSAGES, TOOLS);
+    assert.equal(res.finishReason, "length");
+    assert.deepEqual(res.tool_calls, []);
+  } finally { stub.restore(); }
+});
+
+test("malformed SSE frame cannot produce executable arguments", async () => {
+  const stub = stubFetch(() => sseResponse([
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write_file","arguments":"{\\"path\\":\\"a.txt\\",\\"content\\":\\"x\\"}"}}]}}]}\n\n',
+    'data: {broken json}\n\n',
+    'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n',
+  ]));
+  try {
+    const res = await createOpenAICompatProvider({ baseUrl:"http://127.0.0.1:1", model:"m" }).chat(MESSAGES, TOOLS);
+    assert.deepEqual(res.tool_calls, []);
+    assert.equal(res.finishReason, "length");
+  } finally { stub.restore(); }
+});

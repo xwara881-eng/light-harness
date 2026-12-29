@@ -393,3 +393,27 @@ test("responses: usage.total_tokens → totalTokens (поток и не-стри
     stub2.restore();
   }
 });
+
+test("responses: HTTP success with incomplete status cannot dispatch a tool", async () => {
+  const stub = stubCapture(() => Response.json({ status: "incomplete", output: [
+    {type:"function_call",call_id:"c1",name:"write_file",arguments:'{"path":"a.txt","content":"x"}'}
+  ] }));
+  try {
+    const res = await createResponsesProvider({baseUrl:"http://x/v1",model:"m",stream:false}).chat([{role:"user",content:"write"}],[]);
+    assert.deepEqual(res.tool_calls, []);
+    assert.equal(res.finishReason, "length");
+  } finally { stub.restore(); }
+});
+
+test("responses: completed argument events plus incomplete terminal never dispatch", async () => {
+  const stub = stubCapture(() => new Response([
+    {type:"response.output_item.added", output_index:0,item:{type:"function_call",id:"fc",call_id:"c1",name:"write_file"}},
+    {type:"response.function_call_arguments.done", item_id:"fc", output_index:0, arguments:'{"path":"a.txt","content":"x"}'},
+    {type:"response.incomplete",response:{status:"incomplete",output:[]}},
+  ].map(e=>`data: ${JSON.stringify(e)}\n\n`).join('')+'data: [DONE]\n\n',{headers:{"content-type":"text/event-stream"}}));
+  try {
+    const res=await createResponsesProvider({baseUrl:"http://x/v1",model:"m"}).chat([{role:"user",content:"write"}],[]);
+    assert.deepEqual(res.tool_calls,[]);
+    assert.equal(res.finishReason,"length");
+  } finally {stub.restore();}
+});

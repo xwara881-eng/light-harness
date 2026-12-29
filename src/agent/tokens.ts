@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Учёт токенов контекста.
 // Для llama.cpp (и серверов, совместимых с его API) используем серверный
 // токенизатор: POST /tokenize {"content": "..."} -> {"tokens": [...]}.
@@ -10,17 +11,15 @@
 
 /** Приблизительная оценка токенов: ~4 латинских символа на токен, ~2 многобайтовых. */
 export function estimateTokens(text: string): number {
-  let mb = 0;
-  const chars = [...text];
-  for (const ch of chars) if ((ch.codePointAt(0) ?? 0) > 0x7f) mb++;
-  const ascii = chars.length - mb;
+  let mb = 0, ascii = 0;
+  for (const ch of text) { if ((ch.codePointAt(0) ?? 0) > 0x7f) mb++; else ascii++; }
   return Math.ceil(ascii / 4 + mb / 2);
 }
 
 export interface TokenCounter {
   readonly kind: "server" | "heuristic";
   /** Число токенов в тексте (может использовать кеш). */
-  count(text: string): Promise<number>;
+  count(text: string, signal?: AbortSignal): Promise<number>;
   /**
    * Токены реального чат-шаблона сервера (llama.cpp: GET /props →
    * chat_template, затем POST /tokenize). Если сервер не отдал шаблон —
@@ -48,20 +47,17 @@ const CANONICAL_TOOLS = [
 export function heuristicCounter(): TokenCounter {
   return {
     kind: "heuristic",
-    async count(text: string): Promise<number> {
+    async count(text: string, signal?: AbortSignal): Promise<number> {
+      signal?.throwIfAborted();
       return estimateTokens(text);
     },
   };
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: ac.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number, outer?: AbortSignal): Promise<Response> {
+  // The timeout must survive receipt of headers and cover resp.json()/text().
+  const deadline = AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...init, signal: outer ? AbortSignal.any([deadline, outer]) : deadline });
 }
 
 async function postJson(
@@ -185,18 +181,20 @@ export async function createTokenCounter(
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
 
-  const request = async (content: string): Promise<number | null> => {
+  const request = async (content: string, signal?: AbortSignal): Promise<number | null> => {
+    signal?.throwIfAborted();
     try {
       const resp = await fetchWithTimeout(
         url,
         { method: "POST", headers, body: JSON.stringify({ content }) },
-        timeoutMs,
+        timeoutMs, signal,
       );
-      if (!resp.ok) return null;
+      if (!resp.ok) { void resp.body?.cancel().catch(() => {}); return null; }
       const json = (await resp.json()) as { tokens?: unknown };
       if (!Array.isArray(json.tokens)) return null;
       return json.tokens.length;
     } catch {
+      signal?.throwIfAborted();
       return null;
     }
   };
@@ -213,13 +211,17 @@ export async function createTokenCounter(
   return {
     kind: "server",
     templateTokens,
-    async count(text: string): Promise<number> {
-      const hit = memo.get(text);
-      if (hit !== undefined) return hit;
-      const n = await request(text);
-      const value = n ?? estimateTokens(text); // деградация на оценку, если запрос упал
-      memo.set(text, value);
-      return value;
+    async count(text: string, signal?: AbortSignal): Promise<number> {
+      signal?.throwIfAborted();
+      // Do not retain serialized history as Map keys after compaction.
+      const key = createHash("sha256").update(text).digest("hex");
+      const hit = memo.get(key);
+      if (hit !== undefined) { memo.delete(key); memo.set(key, hit); return hit; }
+      const n = await request(text, signal);
+      if (n === null) return estimateTokens(text); // a transient estimate is not memoized
+      if (memo.size >= 4096) memo.delete(memo.keys().next().value!);
+      memo.set(key, n);
+      return n;
     },
   };
 }

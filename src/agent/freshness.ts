@@ -17,13 +17,23 @@ function isCorrection(text: string): boolean {
   return words.every((word) => CORRECTION_WORDS.has(word));
 }
 
+/** Resolve an elliptical 'newer' follow-up to the previous substantive request. */
+export function freshnessTopic(question: string, priorQuestion?: string | string[]): string {
+  const previous = typeof priorQuestion === "string" ? [priorQuestion] : priorQuestion;
+  return isCorrection(question) ? previous?.findLast(text => !isCorrection(text)) ?? question : question;
+}
+
+export function historicalFreshnessQuestion(question: string, priorQuestion?: string | string[]): string | undefined {
+  const topic = freshnessTopic(question, priorQuestion);
+  return topic !== question && USER_PERIOD.test(topic) ? topic : undefined;
+}
+
 export function searchFreshness(question: string, priorQuestion?: string | string[], today = localDate()): SearchFreshness | undefined {
   if (TEXT_TASK.test(question) || USER_PERIOD.test(question) || /https?:\/\//i.test(question)) return undefined;
   const recent = RECENT.test(question);
   // Short corrections such as “вообще не новые” inherit the preceding model constraint.
-  const previous = typeof priorQuestion === "string" ? [priorQuestion] : priorQuestion;
-  const topic = isCorrection(question)
-    ? previous?.findLast((text) => !isCorrection(text)) ?? question : question;
+  const topic = freshnessTopic(question, priorQuestion);
+  if (USER_PERIOD.test(topic)) return undefined;
   const match = MODEL_SELECTION.test(topic) ? MODEL_CEILING.exec(topic) : null;
   const ceiling = Number(match?.[1]?.replace(",", "."));
   const catalog = ceiling > 0 && Number.isSafeInteger(Math.floor(ceiling * 1e9))
@@ -31,18 +41,24 @@ export function searchFreshness(question: string, priorQuestion?: string | strin
   if (!recent && !catalog) return undefined;
   const since = new Date(`${today}T00:00:00Z`);
   since.setUTCDate(since.getUTCDate() - (catalog ? (recent ? 180 : 365) : 90));
-  return { today, since: since.toISOString().slice(0, 10), catalog, newestFirst: recent };
+  return { today, since: since.toISOString().slice(0, 10), catalog, newestFirst: recent,
+    ...(topic !== question ? { inheritedQuestion: topic } : {}) };
 }
 
 export function currentSearchArgs(args: Record<string, unknown>, scope: SearchFreshness, firstSearch: boolean): Record<string, unknown> {
   if (firstSearch && scope.catalog) {
     return { source: "models", max_parameters_b: scope.catalog.ceiling, dense_only: scope.catalog.denseOnly };
   }
-  if (typeof args.query !== "string" || args.url) return args;
-  const benchmark = /\b(?:benchmarks?|leaderboard|evaluation|mmlu|gpqa|elo)\b|бенчмарк|рейтин[гк]/iu.test(args.query);
-  if (args.source === "models" && !benchmark) return args;
+  if (args.url) return args;
+  const phrase = typeof args.query === "string" ? args.query : "";
+  const benchmark = /\b(?:benchmarks?|leaderboard|evaluation|mmlu|gpqa|elo)\b|бенчмарк|рейтин[гк]/iu.test(phrase);
+  if (args.source === "models" && !benchmark) {
+    if (!scope.catalog) return args;
+    return { ...args, max_parameters_b: scope.catalog.ceiling, dense_only: scope.catalog.denseOnly };
+  }
+  if (!phrase) return args;
   const year = scope.today.slice(0, 4);
-  const query = args.query.replace(/(^|[\s(])((?:19|20)\d{2})(?=$|[\s.,)])/g,
+  const query = phrase.replace(/(^|[\s(])((?:19|20)\d{2})(?=$|[\s.,)])/g,
     (match, boundary: string, requestedYear: string) => requestedYear === year ? match : boundary)
     .replace(/\s{2,}/g, " ").trim();
   if (!query) return args;

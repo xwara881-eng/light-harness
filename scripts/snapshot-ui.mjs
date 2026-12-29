@@ -26,6 +26,15 @@ const VISCFG = join(configDir, "preferences.json");
 
 const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
+async function waitUntil(check, label, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await tick(20);
+  }
+  throw new Error(`Не дождались: ${label}`);
+}
+
 class Term {
   constructor(cols, rows) {
     this.cols = cols;
@@ -237,7 +246,10 @@ function save(name, s) {
     ],
   });
   s.stdin.write("прогони команду\r");
-  await tick(300);
+  await waitUntil(() => s.term.lines.some((line) => {
+    const text = line.trimStart();
+    return /^[✓>]/.test(text) && /Shell\s+echo snapshot-ok/.test(text);
+  }), "завершение Shell");
   save("04-autorun", s);
   const shellRow = s.term.lines.findIndex((line) => {
     const text = line.trimStart();
@@ -246,8 +258,7 @@ function save(name, s) {
   if (shellRow < 0) throw new Error("Успешный вызов Shell не отрисован");
   const shellCol = s.term.lines[shellRow].search(/\S/);
   s.stdin.write(`\x1b[<0;${shellCol + 1};${shellRow + 1}M`);
-  await tick(120);
-  if (!s.term.dump().includes('"command": "echo snapshot-ok"')) throw new Error("Аргументы Shell не раскрылись");
+  await waitUntil(() => s.term.dump().includes('"command": "echo snapshot-ok"'), "раскрытие аргументов Shell");
   save("12-tool-expanded", s);
   s.stdin.write("/exit\r");
   await tick(60);

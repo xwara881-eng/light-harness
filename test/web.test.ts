@@ -390,6 +390,23 @@ test("SSRF: localhost и DNS с приватным адресом запреще
   );
 });
 
+test("SSRF: транспорт получает только адреса, проверенные DNS-валидатором", async () => {
+  let validated: Array<{ address: string; family: number }> | undefined;
+  const tool = createWebSearchTool({
+    lookupImpl: async (hostname) => {
+      assert.equal(hostname, "public.example");
+      return PUBLIC;
+    },
+    fetchImpl: async (_input, _init, addresses) => {
+      validated = addresses ? [...addresses] : undefined;
+      return htmlResponse("<main>публичная страница</main>");
+    },
+  });
+  const result = await tool.execute({ url: "https://public.example/page" }, { cwd: process.cwd() });
+  assert.match(result, /публичная страница/);
+  assert.deepEqual(validated, PUBLIC);
+});
+
 test("SSRF: редирект на приватный адрес отклоняется", async () => {
   let hops = 0;
   const tool = makeTool(async () => {
@@ -585,4 +602,13 @@ test("htmlToText: теги и сущности", () => {
   const text = htmlToText("<p>a&nbsp;&amp;&lt;b&gt;</p><p>вторая</p>");
   assert.ok(text.includes("a &<b>"));
   assert.ok(text.includes("вторая"));
+});
+
+test("SSRF rejects noncanonical mapped loopback and non-unicast IPv6", async () => {
+  for (const address of ["0:0:0:0:0:ffff:7f00:1", "0:0:0:0:0:0:0:1", "ff02::1", "::127.0.0.1", "fe80::a"]) {
+    let called=false;
+    const tool=createWebSearchTool({lookupImpl:async()=>[{address,family:6}],fetchImpl:async()=>{called=true;return new Response("bad");}});
+    await assert.rejects(tool.execute({url:"http://ipv6-fixture.invalid/"},{cwd:process.cwd()}),/приватным адресам/,address);
+    assert.equal(called,false);
+  }
 });

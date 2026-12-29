@@ -164,6 +164,35 @@ test("failed image requests do not break the next text turn", async () => {
   assert.equal(await agent.send("question"), "ok");
 });
 
+test("large images stream with exact JSON and Content-Length on both protocols and on retry", async (t) => {
+  const dataUrl = `data:image/png;base64,${"a".repeat(330_000)}==`;
+  const attachment = { dataUrl, bytes: 247_500, name: "private-filename.png" };
+  const text = "Проверь 🌞";
+  const requests: boolean[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    assert.ok(init?.body instanceof ReadableStream);
+    const wire = await new Response(init.body).text();
+    assert.equal(new Headers(init.headers).get("content-length"), String(Buffer.byteLength(wire)));
+    assert.ok(!wire.includes(attachment.name));
+    const body = JSON.parse(wire);
+    requests.push(body.stream);
+    if (url.endsWith("/responses")) {
+      assert.equal(body.input[0].content[0].text, text);
+      assert.equal(body.input[0].content[1].image_url, dataUrl);
+      return Response.json({ output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] });
+    }
+    assert.equal(body.messages[0].content[0].text, text);
+    assert.equal(body.messages[0].content[1].image_url.url, dataUrl);
+    if (body.stream) return new Response("broken SSE", { status: 500 });
+    return Response.json({ choices: [{ message: { content: "ok" } }] });
+  });
+  const opts = { baseUrl: "https://example.org/v1", model: "fixture" };
+  for (const provider of [createOpenAICompatProvider(opts), createResponsesProvider(opts)]) {
+    assert.equal((await provider.chat([{ role: "user", content: text, images: [attachment] }], [])).content, "ok");
+  }
+  assert.deepEqual(requests, [true, false, true]);
+});
+
 test("a tight context drops older images but never silently drops the current image", async () => {
   let calls = 0;
   const agent = new Agent({ name: "vision", async chat(messages) {

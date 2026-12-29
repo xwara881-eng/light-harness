@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -255,14 +254,11 @@ test("короткий результат инструмента не обрез
 
 function processExists(pid: number): boolean {
   try {
-    const cmd =
-      process.platform === "win32"
-        ? `tasklist /FI "PID eq ${pid}" /NH`
-        : `ps -p ${pid} -o pid=`;
-    const out = execSync(cmd, { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).toString();
-    return out.includes(String(pid));
-  } catch {
-    return false;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
   }
 }
 
@@ -491,7 +487,8 @@ test("run_shell: отмена по AbortSignal убивает процесс, ф
   const pid = Number(readFileSync(pidFile, "utf8"));
   ac.abort();
   await assert.rejects(p, (e: Error) => e.name === "AbortError");
-  await sleep(700);
+  const deadline = Date.now() + 5000;
+  while (processExists(pid) && Date.now() < deadline) await sleep(100);
   assert.ok(!processExists(pid), `процесс ${pid} должен быть убит после отмены`);
 });
 
@@ -513,7 +510,8 @@ test("таймаут инструмента в цикле не оставляе�
   await answerPromise;
   assert.ok(existsSync(pidFile), "скрипт должен успеть стартовать");
   const pid = Number(readFileSync(pidFile, "utf8"));
-  await sleep(700);
+  const deadline = Date.now() + 5000;
+  while (processExists(pid) && Date.now() < deadline) await sleep(100);
   assert.ok(!processExists(pid), `процесс ${pid} должен быть убит по таймауту`);
   const toolMsg = agent.history.find((m) => m.role === "tool");
   assert.ok(toolMsg?.content?.includes("не ответил"), "модель должна получить понятную ошибку таймаута");
@@ -524,4 +522,43 @@ test("стриминг дельт доходит до onEvent", async () => {
   await agent.send("hello");
   const deltas = events.filter((e) => e.type === "text_delta").map((e) => (e.type === "text_delta" ? e.text : ""));
   assert.equal(deltas.join(""), "привет мир");
+});
+
+test("empty reply after a local tool attempts one tools-disabled synthesis", async () => {
+  let calls=0;
+  const read = builtinTools().find(t=>t.spec.name==='read_file')!;
+  const agent=new Agent({name:"fixture",async chat(messages,specs){
+    if(calls++===0)return toolCallResponse("read_file",{path:"x"},"read");
+    if(calls===2)return {content:null,tool_calls:[]};
+    assert.equal(calls,3); assert.deepEqual(specs,[]);
+    assert.match(messages.at(-1)?.content??"", /fixture data/);
+    assert.doesNotMatch(messages[0]?.content??"",/Current local date: undefined|Source excerpts/);
+    return textResponse("fixture data summarized");
+  }},[{...read,async execute(){return "fixture data";}}]);
+  assert.equal(await agent.send("read x"),"fixture data summarized");
+});
+
+test("two empty replies produce an explicit bounded error", async () => {
+  let calls=0;
+  const agent=new Agent({name:"fixture",async chat(){calls++;return {content:null,tool_calls:[]};}},[],{maxSteps:8});
+  assert.match(await agent.send("hi"),/^\[harness\] Модель не сформулировала/);
+  assert.equal(calls,2);
+});
+
+test("duplicate provider call ids cannot collapse the action journal", async () => {
+  const events:AgentEvent[]=[]; let runs=0;
+  const probe:Tool={spec:{name:"read_file",description:"",parameters:{}},async execute(){runs++;return `answer${runs}`;}};
+  const agent=new Agent(createMockProvider([{content:null,tool_calls:[{id:"same",name:"read_file",arguments:{path:"a"}},{id:"same",name:"read_file",arguments:{path:"b"}}]},textResponse("done")]),[probe],{onEvent:e=>events.push(e)});
+  assert.equal(await agent.send("read both"),"done");
+  const ids=events.filter(e=>e.type==="tool_call").map(e=>e.id);
+  assert.equal(new Set(ids).size,2);
+  assert.equal(runs,2);
+  assert.deepEqual(events.filter(e=>e.type==="tool_result").map(e=>e.id),ids);
+});
+
+test("reused tool ids across provider turns are made unique in the journal",async()=>{
+  const events:AgentEvent[]=[]; const tool:Tool={spec:{name:"read_file",description:"",parameters:{}},async execute(){return "data";}};
+  const agent=new Agent(createMockProvider([toolCallResponse("read_file",{path:"a"},"reuse"),toolCallResponse("read_file",{path:"b"},"reuse"),textResponse("done")]),[tool],{onEvent:e=>events.push(e)});
+  assert.equal(await agent.send("read both"),"done");
+  const ids=events.filter(e=>e.type==="tool_call").map(e=>e.id);assert.equal(new Set(ids).size,2);
 });

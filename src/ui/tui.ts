@@ -6,7 +6,7 @@
 // и настроенному окну контекста. Правила подтверждения задаются через /confirm. Ctrl+C прерывает
 // генерацию и НЕ закрывает приложение; в простое Ctrl+C / Ctrl+D — выход.
 
-import { Agent, generationReserveFor } from "../agent/loop.ts";
+import { Agent, generationReserveFor, isToolEvent } from "../agent/loop.ts";
 import type { ChatMessage } from "../types.ts";
 import { droppedImagePaths, imageFileArgs, imageLabel, pickImageFiles, readClipboard, readImages, withoutImages } from "../images.ts";
 import type { AgentEvent } from "../agent/loop.ts";
@@ -250,17 +250,19 @@ export async function startTui(io: TuiIo): Promise<void> {
     return redactSessionText(text, sessionSecrets());
   }
 
-  function persistSession(): void {
-    if (!sessionsEnabled()) return;
+  function persistSession(): boolean {
+    if (!sessionsEnabled()) return true;
     try {
       sessionStore.save(workspaceRoot, savedSession, sessionSecrets());
       storageError = "";
+      return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (storageError !== message) {
         storageError = message;
         renderer.system(`(сессия не сохранена: ${message})`, "yellow");
       }
+      return false;
     }
   }
 
@@ -288,7 +290,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         break;
       case "tool_result":
         streamedSegment = "";
-        renderer.toolResult(e.name, e.ok, hideSecrets(e.result), e.id);
+        renderer.toolResult(e.name, e.ok, hideSecrets(e.result), e.id, e.webEvidence === undefined ? undefined : hideSecrets(e.webEvidence));
         break;
       case "tool_parse_error":
         renderer.toolParseError(e.name, hideSecrets(e.error));
@@ -305,7 +307,10 @@ export async function startTui(io: TuiIo): Promise<void> {
         renderer.updateMetrics(usageMetrics());
         break;
     }
-    if (recordingTurn && (e.type === "tool_call" || e.type === "tool_result" || e.type === "tool_parse_error")) persistSession();
+    if (recordingTurn && isToolEvent(e) && !persistSession() && e.type === "tool_started") {
+      recordingTurn.events.pop();
+      throw new Error("Не удалось записать действие в журнал сессии. Действие не запущено.");
+    }
   };
 
   const editor = new ScreenInput(chat.screen, stdin, stdout, {
@@ -390,13 +395,22 @@ export async function startTui(io: TuiIo): Promise<void> {
   let confirmFinish: ((allowed: boolean) => void) | null = null;
 
   let closing = false;
+  let turnSettled: Promise<void> | undefined;
+  const onTerminate = () => shutdown(143);
+  const onInterrupt = () => shutdown(130);
+  const onHangup = () => shutdown(129);
   function shutdown(code: number): void {
     if (closing) return;
     closing = true;
     controller?.abort();
     editor.stop();
     chat.stop();
-    void jobs.close().then(() => {
+    void Promise.all([jobs.close(), turnSettled]).then(() => {
+      if (!io.onExit) {
+        process.off("SIGTERM", onTerminate);
+        process.off("SIGINT", onInterrupt);
+        process.off("SIGHUP", onHangup);
+      }
       if (io.onExit) io.onExit(code);
       else process.exit(code);
     });
@@ -516,8 +530,11 @@ export async function startTui(io: TuiIo): Promise<void> {
   }
 
   async function runAgentTurn(text: string, prompt?: ImagePrompt, previous?: SessionTurn): Promise<void> {
-    const checkpoint = previous?.events.filter(e => e.type === "tool_call" || e.type === "tool_result" || e.type === "tool_parse_error") ?? [];
-    const turn: SessionTurn = { prompt: hideSecrets(prompt?.display ?? text), events: checkpoint.slice(), state: "running", resumable: !prompt?.images.length };
+    const checkpoint = previous?.events.filter(isToolEvent) ?? [];
+    const turn: SessionTurn = {
+      prompt: previous?.prompt ?? hideSecrets(prompt?.display ?? text), events: checkpoint.slice(), state: "running", resumable: true,
+      resumePrompt: previous?.resumePrompt ?? (prompt?.images.length ? hideSecrets(text) : undefined),
+    };
     if (!savedSession.title) savedSession.title = sessionTitle(turn.prompt);
     if (previous) savedSession.turns[savedSession.turns.length - 1] = turn;
     else savedSession.turns.push(turn);
@@ -528,6 +545,8 @@ export async function startTui(io: TuiIo): Promise<void> {
     // остаётся доступным, пока ответ стримится.
     sessionState = "generating";
     controller = new AbortController();
+    const settled = Promise.withResolvers<void>();
+    turnSettled = settled.promise;
     taskStart = Date.now();
     taskToolCalls = 0;
     lastUsage = {};
@@ -536,7 +555,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     const agent = sessionAgent;
     agent.opts.signal = controller.signal;
     try {
-      const answer = await agent.send(text, prompt?.images, checkpoint);
+      const answer = await agent.send(text, prompt?.images, checkpoint, previous?.resumePrompt !== undefined);
       renderer.waiting(false);
       renderer.endStream();
       // Печатать только то, что НЕ прозвучало стримингом (служебные ответы).
@@ -572,6 +591,8 @@ export async function startTui(io: TuiIo): Promise<void> {
         elapsedMs: Date.now() - taskStart,
       });
       if (turn.state === "done") void refreshContextWindow();
+      turnSettled = undefined;
+      settled.resolve();
     }
   }
 
@@ -655,7 +676,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     switch (cmd) {
       case "resume": {
         const previous = resumableTurn();
-        if (previous) await runAgentTurn(previous.prompt, undefined, previous);
+        if (previous) await runAgentTurn(previous.resumePrompt ?? previous.prompt, undefined, previous);
         else renderer.system("Нет прерванной текстовой задачи для продолжения", "gray");
         break;
       }
@@ -1735,7 +1756,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         const view = renderer.snapshotTranscript();
         const characters = view.blocks.reduce((sum, block) =>
           sum + block.lines.reduce((length, line) => length + line.length, 0), 0);
-        if (characters <= 128_000) {
+        if (characters + view.tools.reduce((sum, entry) => sum + entry.result.length, 0) <= 128_000) {
           if (recentViews.size === 2) recentViews.delete(recentViews.keys().next().value!);
           recentViews.set(key, view);
         }
@@ -2558,6 +2579,11 @@ export async function startTui(io: TuiIo): Promise<void> {
     renderer.system("первый запуск: выберите бэкенд и модель (конфиг 1.0: ~/.light-harness/preferences.json)");
   }
 
+  if (!io.onExit) {
+    process.on("SIGTERM", onTerminate);
+    process.on("SIGINT", onInterrupt);
+    process.on("SIGHUP", onHangup);
+  }
   editor.start();
 }
 

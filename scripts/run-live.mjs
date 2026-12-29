@@ -30,6 +30,8 @@ function parseArgs(argv) {
     minFreeMb: 2048,
     server: "",
     readyTimeout: 120,
+    rc6: false,
+    mmproj: "",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -41,6 +43,8 @@ function parseArgs(argv) {
     else if (a === "--min-free-mb") out.minFreeMb = Number(next());
     else if (a === "--server") out.server = next() ?? "";
     else if (a === "--ready-timeout") out.readyTimeout = Number(next());
+    else if (a === "--rc6") out.rc6 = true;
+    else if (a === "--mmproj") out.mmproj = next() ?? "";
     else {
       console.error(`Неизвестный аргумент: ${a}`);
       process.exit(2);
@@ -104,7 +108,7 @@ async function waitForReady(port, timeoutSec) {
   const deadline = Date.now() + timeoutSec * 1000;
   while (Date.now() < deadline) {
     try {
-      const resp = await fetch(url);
+      const resp = await fetch(url, { signal: AbortSignal.timeout(1500) });
       if (resp.ok) return true;
     } catch {
       // сервер ещё поднимается
@@ -117,7 +121,8 @@ async function waitForReady(port, timeoutSec) {
 function killTree(child) {
   if (!child || child.exitCode !== null) return;
   if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    // llama-server is launched directly and owns its inference threads.
+    child.kill("SIGKILL");
   } else {
     try {
       process.kill(-child.pid, "SIGKILL");
@@ -141,6 +146,10 @@ async function main() {
     console.error(`GGUF не найден: ${args.model}`);
     process.exit(2);
   }
+  if (args.mmproj && !existsSync(args.mmproj)) {
+    console.error(`Vision-проектор не найден: ${args.mmproj}`);
+    process.exit(2);
+  }
   const serverBin = findServer(args.server);
   if (!serverBin) {
     console.error(
@@ -148,7 +157,7 @@ async function main() {
     );
     process.exit(2);
   }
-  const modelSize = statSync(args.model).size;
+  const modelSize = statSync(args.model).size + (args.mmproj ? statSync(args.mmproj).size : 0);
   checkMemory(args, modelSize);
 
   const serverArgs = [
@@ -158,11 +167,15 @@ async function main() {
     "--ctx-size", String(args.ctx),
     "-ngl", String(args.gpuLayers),
   ];
+  const modelId = path.basename(args.model, path.extname(args.model));
+  if (args.rc6) serverArgs.push("--alias", modelId, "--parallel", "1", "--reasoning", "off");
+  if (args.mmproj) serverArgs.push("--mmproj", args.mmproj);
   console.log(`Запуск: ${serverBin} ${serverArgs.join(" ")}`);
   const server = spawn(serverBin, serverArgs, {
     cwd: ROOT,
     stdio: "inherit",
     detached: process.platform !== "win32",
+    windowsHide: true,
   });
   let serverStopped = false;
   const stopServer = () => {
@@ -184,8 +197,8 @@ async function main() {
   }
   console.log(`llama-server готов: http://127.0.0.1:${args.port}`);
 
-  const modelId = path.basename(args.model, path.extname(args.model));
-  const test = spawn(process.execPath, [path.join(HERE, "live.ts")], {
+  const testArgs = args.rc6 ? ["--test", path.join(HERE, "rc6-live.ts")] : [path.join(HERE, "live.ts")];
+  const test = spawn(process.execPath, testArgs, {
     cwd: ROOT,
     stdio: "inherit",
     env: {
@@ -193,6 +206,7 @@ async function main() {
       HARNESS_PROVIDER: "openai",
       HARNESS_BASE_URL: `http://127.0.0.1:${args.port}/v1`,
       HARNESS_MODEL: modelId,
+      HARNESS_RC6_VISION: args.mmproj ? "1" : "0",
     },
   });
   const code = await new Promise((resolve) => test.on("exit", resolve));

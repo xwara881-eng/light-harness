@@ -44,6 +44,8 @@ const env = {
   ...storeEnv,
   HARNESS_PROVIDER: mock ? "mock" : "lmstudio",
   HARNESS_MODEL: mock ? "mock" : model,
+  // run_shell is available in High; this tour accepts only its expected call.
+  HARNESS_MODE: "high",
   ...(mock ? { HARNESS_MOCK_DELAY: "100", HARNESS_MOCK_SCRIPT: JSON.stringify([
     { content: "poke-ready" },
     tool("write_file", { path: file, content: "poke-original" }),
@@ -74,7 +76,7 @@ async function enter(text, rendered) {
   return output.slice(start);
 }
 
-async function turn(prompt, verify, expectedState = "done", cancel = false) {
+async function turn(prompt, verify, expectedState = "done", cancel = false, confirmation) {
   const start = output.length;
   stdin.write(`${prompt}\r`);
   const record = () => {
@@ -87,6 +89,11 @@ async function turn(prompt, verify, expectedState = "done", cancel = false) {
   if (cancel) {
     await until(() => output.slice(start).includes("Thinking"), "generation started");
     stdin.write("\x03");
+  }
+  if (confirmation) {
+    await until(() => output.slice(start).includes(`выполнить? ${confirmation.tool}`), `${confirmation.tool} confirmation`);
+    assert.ok(output.slice(start).includes(confirmation.command), "confirmation must show the expected command");
+    stdin.write(`${confirmation.answer}\r`);
   }
   const last = await until(() => {
     const value = record();
@@ -120,7 +127,7 @@ try {
   await turn(`Use run_shell with this exact command: ${command}`, async (events) => {
     result(events, "run_shell");
     assert.equal((await readFile(marker, "utf8")).trim(), "poke-shell-ok");
-  });
+  }, "done", false, { tool: "run_shell", command, answer: "yes" });
   await turn("Call read_file on missing-poke-file and report its error.", (events) => result(events, "read_file", false));
   await turn("Write a long explanation of terminal rendering.", () => {}, "interrupted", true);
   await turn("Reply with poke-recovered.", (events) => assert.ok(events.some((event) => event.type === "text_delta")));

@@ -1,0 +1,165 @@
+{
+  "generatedAt": "2026-12-18T21:28:08.244Z",
+  "provider": {
+    "kind": "openai",
+    "baseUrl": "http://127.0.0.1:1234/v1",
+    "model": "qwen3.5-2b",
+    "tokenCounter": "heuristic"
+  },
+  "startInput": {
+    "tokens": 568,
+    "chars": 2258,
+    "note": "system + первый user + JSON-схемы 5 инструментов"
+  },
+  "scenarios": [
+    {
+      "name": "write_file → read_file (последовательные вызовы)",
+      "ok": true,
+      "checks": [
+        {
+          "check": "ответ без ошибки",
+          "ok": true
+        },
+        {
+          "check": "write_file вызван",
+          "ok": true
+        },
+        {
+          "check": "write_file выполнен без ошибки",
+          "ok": true
+        },
+        {
+          "check": "read_file вызван",
+          "ok": true
+        },
+        {
+          "check": "порядок: write до read",
+          "ok": true,
+          "detail": "write_file → read_file"
+        },
+        {
+          "check": "результат write_file реален: файл на диске равен аргументам вызова",
+          "ok": true
+        },
+        {
+          "check": "история валидна (пары tool_call ↔ tool)",
+          "ok": true
+        }
+      ],
+      "elapsedMs": 1548,
+      "requests": 3,
+      "promptTokens": 2823,
+      "completionTokens": 200
+    },
+    {
+      "name": "edit_file (корректность изменения файла)",
+      "ok": true,
+      "checks": [
+        {
+          "check": "ответ без ошибки",
+          "ok": true
+        },
+        {
+          "check": "мутация вызвана (edit_file или write_file)",
+          "ok": true,
+          "detail": "read_file → edit_file → write_file → run_shell"
+        },
+        {
+          "check": "мутация выполнена без ошибки",
+          "ok": true
+        },
+        {
+          "check": "результат edit_file реален: new_text на диске",
+          "ok": true
+        },
+        {
+          "check": "модель следовала заданию: использован edit_file",
+          "ok": true,
+          "soft": true,
+          "detail": "read_file → edit_file → write_file → run_shell"
+        },
+        {
+          "check": "на диске появилось 'пока'",
+          "ok": true,
+          "soft": true
+        }
+      ],
+      "elapsedMs": 2875,
+      "requests": 5,
+      "promptTokens": 5012,
+      "completionTokens": 424
+    },
+    {
+      "name": "run_shell (реальный вывод)",
+      "ok": true,
+      "checks": [
+        {
+          "check": "ответ без ошибки",
+          "ok": true
+        },
+        {
+          "check": "run_shell вызван",
+          "ok": true
+        },
+        {
+          "check": "в реальном выводе есть live-ok",
+          "ok": true
+        }
+      ],
+      "elapsedMs": 1048,
+      "requests": 2,
+      "promptTokens": 1760,
+      "completionTokens": 111
+    },
+    {
+      "name": "web_search (реальный поиск)",
+      "ok": true,
+      "checks": [
+        {
+          "check": "ответ без ошибки",
+          "ok": true
+        },
+        {
+          "check": "web_search вернул результат без ошибки",
+          "ok": true
+        }
+      ],
+      "elapsedMs": 4211,
+      "requests": 2,
+      "promptTokens": 2497,
+      "completionTokens": 518
+    },
+    {
+      "name": "компактизация под маленьким окном (contextTokens=2500)",
+      "ok": true,
+      "checks": [
+        {
+          "check": "ответ без ошибки",
+          "ok": true
+        },
+        {
+          "check": "история валидна после компактизации",
+          "ok": true
+        },
+        {
+          "check": "компактизация сработала (сокращения/удаления в истории)",
+          "ok": true,
+          "detail": "stats={\"shrunkResults\":0,\"shrunkArgs\":0,\"droppedBlocks\":1}, history=4 msgs"
+        }
+      ],
+      "elapsedMs": 673,
+      "requests": 1,
+      "promptTokens": 881,
+      "completionTokens": 101
+    }
+  ],
+  "web": {
+    "status": "ok"
+  },
+  "totals": {
+    "requests": 18,
+    "promptTokens": 12973,
+    "completionTokens": 1354,
+    "elapsedMs": 10361
+  }
+}

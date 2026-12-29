@@ -56,6 +56,7 @@ export interface CompactBudget {
    * Не заданы — используется приблизительная константа TEMPLATE_BASE_TOKENS.
    */
   templateTokens?: number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -107,7 +108,8 @@ export async function compactHistory(
   const countAll = async (msgs: ChatMessage[]): Promise<number> => {
     let total = 0;
     for (const m of msgs) {
-      total += (await counter.count(serializeMessage(m))) + ROLE_OVERHEAD_TOKENS;
+      budget.signal?.throwIfAborted();
+      total += (await counter.count(serializeMessage(m), budget.signal)) + ROLE_OVERHEAD_TOKENS;
       // Vision tokenization depends on the model. Never tokenize the base64 as text.
       for (const image of m.images ?? []) total += image.estimatedTokens ?? 1024;
     }

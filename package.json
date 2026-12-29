@@ -1,6 +1,6 @@
 {
   "name": "light-harness",
-  "version": "1.0.0-rc.5",
+  "version": "1.0.0-rc.6.1",
   "description": "Light Harness 1.0 RC: локальный coding harness, CLI/TUI, Node >= 23.6, без внешних зависимостей.",
   "type": "module",
   "bin": {
@@ -15,6 +15,7 @@
     "test": "node --test",
     "demo": "node scripts/demo-broken.ts",
     "test:live": "node scripts/live.ts",
+    "test:rc6:live": "node --test scripts/rc6-live.ts",
     "visual": "node scripts/visual-debug.mjs",
     "poke": "node scripts/poke-all.mjs",
     "measure:leaks": "node scripts/measure-leaks.mjs"

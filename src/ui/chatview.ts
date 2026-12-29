@@ -334,14 +334,14 @@ export class ChatView {
     this.scheduleRender();
   }
 
-  toolResult(name: string, ok: boolean, result: string, id?: string): void {
+  toolResult(name: string, ok: boolean, result: string, id?: string, fullResult?: string): void {
     this.closeStream();
     const clean = sanitizeExternal(result);
     if (!this.feed.finish(name, ok, clean, id)) {
       this.toolCall(name, "", id);
       this.feed.finish(name, ok, clean, id);
     }
-    this.toolHistory.push({ name: sanitizeExternal(name), ok, result: clean });
+    this.toolHistory.push({ name: sanitizeExternal(name), ok, result: fullResult === undefined ? clean : sanitizeExternal(fullResult) });
     this.scheduleRender();
   }
 

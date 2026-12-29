@@ -3,6 +3,8 @@
 // таймауты инструментов, ошибки инструментов возвращаются модели как результат,
 // отмена по AbortSignal, лимит шагов.
 
+import { createHash } from "node:crypto";
+import path from "node:path";
 import type { ChatMessage, ChatOptions, ImageAttachment, Provider, Tool, ToolCall } from "../types.ts";
 import { checkImages, trimImages } from "../images.ts";
 import { findTool, toolSpecs } from "../tools/registry.ts";
@@ -11,15 +13,16 @@ import { compactHistory, ContextOverflowError } from "./context.ts";
 import type { CompactionStats } from "./context.ts";
 import { heuristicCounter, type TokenCounter } from "./tokens.ts";
 import { WEB_RESEARCH_CALL_LIMIT, MODE_MAX_STEPS, MODE_TOOL_NAMES, systemPromptForMode, usesWebResearch, type AgentMode } from "./modes.ts";
-import { currentSearchArgs, localDate, searchFreshness } from "./freshness.ts";
+import { currentSearchArgs, historicalFreshnessQuestion, localDate, searchFreshness } from "./freshness.ts";
 import { linksInText, nextResearchPage, openedPages, requestedPages, researchCheck, researchExcerpts, searchLinks, webUrlKey } from "./research.ts";
 
 export const DEFAULT_SYSTEM_PROMPT = systemPromptForMode("minimal");
 
 export type AgentEvent =
   | { type: "text_delta"; text: string }
-  | { type: "tool_call"; id: string; name: string; arguments: string }
-  | { type: "tool_result"; id: string; name: string; ok: boolean; result: string }
+  | { type: "tool_call"; id: string; name: string; arguments: string; tracked?: boolean }
+  | { type: "tool_started"; id: string; key: string }
+  | { type: "tool_result"; id: string; name: string; ok: boolean; result: string; webEvidence?: string }
   | { type: "tool_parse_error"; name: string; error: string }
   | { type: "step"; n: number }
   /** Текст рассуждений, если сервер отдаёт их отдельно (reasoning). */
@@ -63,6 +66,14 @@ const WEB_REQUEST = /\b(?:search|browse|look up)\b[^.!?\n]{0,70}\b(?:web|interne
 const OFFLINE_REQUEST = /\b(?:stay offline|without (?:web|searching|browsing)|(?:don't|do not) (?:search|browse))\b|(?:без поиска|без интернета|поиск не нужен|не ищи|не используй интернет)/iu;
 const SNIPPETS_ONLY_REQUEST = /\b(?:snippets only|(?:don't|do not) open (?:links|pages|sources))\b|(?:только сниппеты|без открытия (?:ссылок|страниц|источников)|не открывай(?:те)? (?:ссылки|страницы|источники))/iu;
 const MAX_AUTOMATIC_PAGE_OPENS = 4;
+const READ_ONLY_TOOLS = new Set(["read_file", "list_dir", "search_files", "glob_files", "web_search"]);
+const UNKNOWN_OUTCOME = "[harness] Outcome unknown after interruption. Inspect state before retrying.";
+
+export type ToolEvent = Extract<AgentEvent, { type: "tool_call" | "tool_started" | "tool_result" | "tool_parse_error" }>;
+
+export function isToolEvent(event: AgentEvent): event is ToolEvent {
+  return event.type === "tool_call" || event.type === "tool_started" || event.type === "tool_result" || event.type === "tool_parse_error";
+}
 
 function truncateToolResult(text: string): string {
   if (text.length <= MAX_TOOL_RESULT_CHARS) return text;
@@ -99,13 +110,13 @@ export class Agent {
     this.repeatGuard.clear();
   }
 
-  async send(userText: string, images: readonly ImageAttachment[] = [], checkpoint: readonly AgentEvent[] = []): Promise<string> {
+  async send(userText: string, images: readonly ImageAttachment[] = [], checkpoint: readonly AgentEvent[] = [], imagesUnavailable = false): Promise<string> {
     if (this.sending) throw new Error("генерация идёт");
     checkImages(images);
     const before = images.length ? this.history.slice() : undefined;
     this.sending = true;
     try {
-      const answer = await this.runTurn(userText, images, checkpoint);
+      const answer = await this.runTurn(userText, images, checkpoint, imagesUnavailable);
       if (before && answer.startsWith("[harness]")) this.history = before;
       return answer;
     } catch (error) {
@@ -138,7 +149,7 @@ export class Agent {
     };
   }
 
-  private async runTurn(userText: string, images: readonly ImageAttachment[], checkpoint: readonly AgentEvent[]): Promise<string> {
+  private async runTurn(userText: string, images: readonly ImageAttachment[], checkpoint: readonly AgentEvent[], imagesUnavailable: boolean): Promise<string> {
     this.checkAbort();
     const chatPlus = this.opts.mode === "chat-plus";
     const tools = this.availableTools;
@@ -150,9 +161,10 @@ export class Agent {
     const offline = research && OFFLINE_REQUEST.test(userText);
     const today = usesWebResearch(this.opts.mode) ? localDate() : undefined;
     const priorQuestions = research && !offline
-      ? this.history.flatMap((message) => message.role === "user" && message.content ? [message.content] : [])
+      ? this.history.flatMap((message) => message.role === "user" && message.content ? [message.content.split("\n[harness] ", 1)[0]!] : [])
       : [];
     const freshness = research && !offline ? searchFreshness(userText, priorQuestions, today) : undefined;
+    const historicalTopic = research && !offline ? historicalFreshnessQuestion(userText, priorQuestions) : undefined;
     if (today) this.history[0] = this.systemMessage();
     // Anti-loop живёт внутри одного запроса: на новый пользовательский запрос
     // счётчики сбрасываются, чтобы не блокировать легитимные повторные вызовы.
@@ -160,75 +172,91 @@ export class Agent {
     this.compactionStats = { shrunkResults: 0, shrunkArgs: 0, droppedBlocks: 0 };
     const user: ChatMessage = { role: "user", content: userText };
     if (images.length) user.images = images;
+    if (imagesUnavailable) user.content += "\n[harness] Изображения из прерванного запроса недоступны. Учитывай сохранённые результаты действий.";
     this.history.push(user);
     if (images.length) trimImages(this.history);
 
     const maxSteps = this.opts.maxSteps ?? MODE_MAX_STEPS[this.opts.mode ?? "minimal"];
     const timeoutMs = this.opts.toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
-    const explicitWeb = research && !offline && (Boolean(freshness) || WEB_REQUEST.test(userText));
+    const explicitWeb = research && !offline && (Boolean(freshness || historicalTopic) || WEB_REQUEST.test(userText));
     const suppliedUrls = research ? linksInText(userText) : new Set<string>();
     let webCalls = 0;
     let finishResearch = false;
     const webEvidence: string[] = [];
+    let hasExpandedEvidence = false;
     const attemptedPages = new Set<string>();
     let automaticOpens = 0;
     let canOpenAutomatically = research && !offline && !SNIPPETS_ONLY_REQUEST.test(userText);
     let hasWorkspaceResults = false;
     let retryFinalAnswer = false;
     const declined = new Map<string, { message: string; count: number }>();
+    const resumedActions = new Map<string, { ok: boolean; result: string }>();
+    const cwd = this.opts.cwd ?? process.cwd();
     const minimum = research && !offline ? requestedPages(userText) : 0;
     let reminded = false;
     const finish = (text: string): string => {
       const note = research && !offline && webCalls && !text.startsWith("[harness]")
         ? researchCheck(text, webEvidence, minimum, attemptedPages.size > 0)
         : "";
-      this.history.push({ role: "assistant", content: text + note });
-      return text + note;
+      const links = note.includes("В ответе нет полных ссылок на открытые страницы.")
+        ? [...openedPages(webEvidence)].slice(0, 5).map(url => `- ${url}`).join("\n") : "";
+      const answer = text + note + (links ? `\n\nПрочитанные страницы (проверь соответствие утверждениям):\n${links}` : "");
+      this.history.push({ role: "assistant", content: answer });
+      return answer;
     };
-    // Rebuild completed pairs only. Never dispatch recorded calls, including pending writes.
+    // Older journals lack the dispatch marker, so a recorded action with no
+    // result must be treated conservatively as possibly executed.
     if (checkpoint.length) {
       let pending: Extract<AgentEvent, { type: "tool_call" }> | undefined;
+      let startedKey: string | undefined;
       let seq = 0;
       const restore = (result?: Extract<AgentEvent, { type: "tool_result" }>) => {
         if (!pending) return;
         const id = `resume_${this.history.length}_${++seq}`;
         const { name, arguments: args } = pending;
+        const parsed = parseToolArgs(args);
+        const refused = result && !result.ok && /^(Вызов отменён пользователем|Инструмент .* запрещён настройками)/.test(result.result);
+        const key = startedKey ?? (!pending.tracked && !READ_ONLY_TOOLS.has(name) && !refused && parsed.ok
+          ? actionKey(name, parsed.args, cwd) : undefined);
+        if (key) resumedActions.set(key, result ?? { ok: false, result: UNKNOWN_OUTCOME });
         this.history.push({ role: "assistant", content: null, tool_calls: [{ id, name, arguments: args }] },
-          { role: "tool", tool_call_id: id, name, content: result?.result ?? "[harness] Outcome unknown after interruption. Inspect state before retrying." });
+          { role: "tool", tool_call_id: id, name, content: result?.result ?? (pending.tracked && !startedKey
+            ? "[harness] Call was interrupted before execution." : UNKNOWN_OUTCOME) });
         if (research && name === "web_search" && result) {
-          webCalls++;
-          if (result.ok) webEvidence.push(result.result);
-          const parsed = parseToolArgs(args);
+          if (!refused) webCalls++;
+          if (result.ok) webEvidence.push(result.webEvidence ?? result.result);
+          hasExpandedEvidence ||= result.webEvidence !== undefined;
+          if (!refused && parsed.ok) this.repeatGuard.set(decisionKey(name, parsed.args), { result: result.result, ok: result.ok, count: 1 });
           if (parsed.ok && typeof parsed.args.url === "string") {
             attemptedPages.add(webUrlKey(parsed.args.url.trim()));
             if (idIsAutomatic(pending.id)) automaticOpens++;
-            if (!result.ok && /^(Вызов отменён пользователем|Инструмент .* запрещён настройками)/.test(result.result)) {
-              canOpenAutomatically = false;
-            }
+            if (refused) canOpenAutomatically = false;
           }
         }
         if (name !== "web_search" && result?.ok) hasWorkspaceResults = true;
-        if (result && !result.ok && /^(Вызов отменён пользователем|Инструмент .* запрещён настройками)/.test(result.result)) {
-          const parsed = parseToolArgs(args);
-          if (parsed.ok) declined.set(decisionKey(name, parsed.args), { message: result.result, count: 1 });
-        }
+        if (refused && parsed.ok) declined.set(decisionKey(name, parsed.args), { message: result.result, count: 1 });
         pending = undefined;
+        startedKey = undefined;
       };
       for (const e of checkpoint) {
         if (e.type === "tool_call") { restore(); pending = e; }
+        if (e.type === "tool_started" && pending?.id === e.id) startedKey = e.key;
         if (e.type === "tool_result" && pending?.id === e.id) restore(e);
-        if (e.type === "tool_parse_error") pending = undefined;
+        if (e.type === "tool_parse_error") { pending = undefined; startedKey = undefined; }
       }
       restore();
       if (seq) user.content += "\n[harness] Resume interrupted work. Check current state, avoid repeating completed actions, and finish outstanding tasks.";
     }
     let freshCatalog = webEvidence.find(text => text.startsWith("Hugging Face ·"));
     let parseRetries = 0;
+    const usedIds = new Set(this.history.flatMap(m => m.tool_calls?.map(call => call.id) ?? []));
+    const searchQuestion = historicalTopic ? `${historicalTopic}\n${userText}` : freshness?.inheritedQuestion ?? userText;
     const currentScope = freshness
       ? ` Research as of ${freshness.today}. Prefer verified sources dated on or after ${freshness.since}. Clearly label older material and confirm current recommendations against original sources.`
+        + (freshness.inheritedQuestion ? ` Preserve the criteria from the preceding user request: ${freshness.inheritedQuestion}` : "")
         + (freshness.catalog ? " Recommend from the dated shortlist retrieved in this turn, with a model-card link for each recommendation. Older suggestions may be background only. A repository creation date does not establish the model's original release date or its benchmark performance." : "")
         + (freshness.catalog && freshness.newestFirst ? " The user wants newer candidates. Prioritize the most recently created cards from this search and give their dates." : "")
-      : "";
+      : historicalTopic ? ` Preserve the explicit historical period and criteria of the preceding request: ${historicalTopic}. Do not replace its period with the current year.` : "";
 
     for (let step = 1; step <= maxSteps; step++) {
       this.checkAbort();
@@ -237,7 +265,7 @@ export class Agent {
       const lastStep = step > 1 && step === maxSteps;
       // High can still use workspace tools once its web budget is exhausted.
       const finalOnly = retryFinalAnswer || (researchOnly ? webStopped || lastStep : research && webCalls > 0 && lastStep);
-      const synthesizeSources = finalOnly && (researchOnly || (retryFinalAnswer && !hasWorkspaceResults));
+      const synthesizeSources = research && finalOnly && (researchOnly || (retryFinalAnswer && !hasWorkspaceResults)) && webCalls > 0;
       const requireWeb = (explicitWeb || minimum > 0) && step === 1 && !webCalls && !finalOnly;
       const availableSpecs = offline || webStopped ? localSpecs : specs;
       const activeSpecs = finalOnly ? [] : requireWeb ? webSpecs : availableSpecs;
@@ -255,24 +283,35 @@ export class Agent {
         notes.push("Search results are leads. Open a relevant source URL from the search results with web_search before doing another keyword search or answering. Use a different URL if that source was already opened.");
       }
       if (finalOnly && !synthesizeSources) {
-        notes.push("Finish the task using the workspace results and any web evidence already collected. Cite the sources used and state what remains incomplete. Return a final answer without any tool calls.");
+        notes.push("Finish the task with the information already collected. State what remains incomplete and cite sources if used. Return a final answer without any tool calls.");
       } else if (webStopped && !researchOnly) {
         notes.push("Web research for this turn is finished. Use the sources already collected, and continue any remaining work with the available workspace tools.");
       }
       let messages = notes.length
         ? [{ ...this.history[0]!, content: `${this.history[0]!.content}\n\n${notes.join("\n")}` }, ...this.history.slice(1)]
         : this.history;
+      let evidenceIndex = -1;
       if (synthesizeSources) {
         const current = this.history.findLastIndex((message) => message.role === "user");
         const priorChat = this.history.slice(1, current).filter((message) =>
           message.role === "user" || (!freshness?.catalog && message.role === "assistant" && !message.tool_calls?.length));
         // Keep historical tool calls out of the final model template so it produces prose.
-        const evidence = researchExcerpts(webEvidence, userText, Infinity);
         messages = [
-          { role: "system", content: `${WEB_RESEARCH_WRAP_UP} Copy complete URLs exactly. Verify units, base years, dates and signs. Prefer published comparable changes to differences of rounded values. Current local date: ${today}.${currentScope}` }, ...priorChat,
-          { ...user, content: `${userText}\n\nSource excerpts:\n${evidence || "No verified sources were retrieved."}` },
+          { role: "system", content: `${WEB_RESEARCH_WRAP_UP} Copy complete URLs exactly. Verify units, base years, dates and signs. Prefer published comparable changes to differences of rounded values. Current local date: ${today}.${currentScope}` }, ...priorChat, user,
         ];
+        evidenceIndex = messages.length - 1;
+      } else if (finalOnly && hasExpandedEvidence) {
+        // Keep the tool pairs from this turn when the answer also needs workspace results.
+        messages = messages.slice();
+        evidenceIndex = messages.findLastIndex(message => message.role === "user");
       }
+      let limit = webEvidence.reduce((n, text) => n + text.length + 2, 0);
+      const addEvidence = () => {
+        if (evidenceIndex < 0) return;
+        const evidence = researchExcerpts(webEvidence, searchQuestion, limit);
+        messages[evidenceIndex] = { ...user, content: `${user.content}\n\nSource excerpts:\n${evidence || "No excerpts available. State this limitation."}` };
+      };
+      addEvidence();
 
       // Перед каждым запросом компактизуем историю под токенный бюджет (если задан).
       // Если всё влезает — история не меняется: начало и определения инструментов
@@ -280,8 +319,7 @@ export class Agent {
       if (this.opts.contextTokens && this.opts.contextTokens > 0) {
         const counter = this.opts.tokenCounter ?? heuristicCounter();
         const reserve = generationReserveFor(this.opts.contextTokens, this.opts.generationReserve);
-        const toolsTokens = await counter.count(JSON.stringify(activeSpecs));
-        let limit = webEvidence.reduce((n, text) => n + text.length + 2, 0);
+        const toolsTokens = await counter.count(JSON.stringify(activeSpecs), this.opts.signal);
         for (;;) try {
           messages = await compactHistory(
             messages,
@@ -290,6 +328,7 @@ export class Agent {
               reserveTokens: reserve,
               toolsTokens,
               templateTokens: counter.templateTokens,
+              signal: this.opts.signal,
             },
             counter,
             this.compactionStats,
@@ -300,10 +339,9 @@ export class Agent {
           // Историю невозможно уложить в бюджет — переполненный контекст
           // не отправляем, возвращаем понятную ошибку.
           if (err instanceof ContextOverflowError) {
-            if (synthesizeSources && limit > 0) {
+            if (evidenceIndex >= 0 && limit > 0) {
               limit = Math.floor(limit * 0.7);
-              const evidence = researchExcerpts(webEvidence, userText, limit);
-              messages[messages.length - 1] = { ...user, content: `${userText}\n\nSource excerpts:\n${evidence || "No excerpts fit the context. State this limitation."}` };
+              addEvidence();
               continue;
             }
             if (step === 1) this.history.splice(this.history.lastIndexOf(user));
@@ -313,10 +351,11 @@ export class Agent {
         }
       }
 
+      this.checkAbort();
       const t0 = Date.now();
       const chatOptions: ChatOptions = {
         signal: this.opts.signal,
-        onText: requireWeb || candidate || (needMoreSources && !reminded && !finalOnly)
+        onText: requireWeb || candidate || (!finalOnly && (hasExpandedEvidence || (needMoreSources && !reminded)))
           ? undefined : (delta) => this.opts.onEvent?.({ type: "text_delta", text: delta }),
       };
       const res = requireWeb
@@ -348,13 +387,17 @@ export class Agent {
       if (res.reasoning) this.opts.onEvent?.({ type: "reasoning", text: res.reasoning });
 
       if (finalOnly) {
+        if (res.finishReason === "length") {
+          const links = [...openedPages(webEvidence)].slice(0, 5).map(url => `- ${url}`).join("\n");
+          return finish("[harness] Итоговый ответ прерван (finish_reason=length). Увеличь лимит генерации или продолжи задачу." + (links ? `\n\nПрочитанные страницы:\n${links}` : ""));
+        }
         const text = (res.content ?? "").replace(/<tool_call\b[^>]*>[\s\S]*?(?:<\/tool_call>|$)/gi, "")
           .split("\n").filter((line) => !/^\s*TOOL:/.test(line)).join("\n").trim();
         const shortlist = synthesizeSources ? freshCatalog?.split("\n").filter((line) => !line.startsWith("[внимание:")).join("\n") : undefined;
         const openedLinks = [...openedPages(webEvidence)].slice(0, 5).map(url => `- ${url}`).join("\n");
         const answer = text || (shortlist
           ? `Поиск нашёл свежих кандидатов. Сравнительный вывод по бенчмаркам пока не сформирован.\n\n${shortlist}`
-          : "[harness] Модель не сформулировала итоговый ответ по собранным данным." +
+          : (webCalls || hasWorkspaceResults ? "[harness] Модель не сформулировала итоговый ответ по собранным данным." : "[harness] Модель не сформулировала итоговый ответ.") +
             (openedLinks ? `\n\nПрочитанные страницы:\n${openedLinks}` : webCalls ? " Ни одну страницу не удалось прочитать." : ""));
         return finish(answer);
       }
@@ -375,30 +418,27 @@ export class Agent {
       // Генерация оборвана (finish_reason=length): оборванными могут быть любые
       // вызовы — и нативные tool_calls, и текстовые TOOL:-строки (последняя могла
       // обрезаться на середине). Фрагменты вызовов выполнять нельзя.
-      if (res.finishReason === "length" && calls.length) {
+      if (res.finishReason === "length" && calls.length && !requireWeb) {
         this.history.push({ role: "assistant", content: res.content ?? "" });
         return "[harness] Генерация прервана (finish_reason=length): tool-call оборван и не выполнялся. Повтори задачу.";
       }
 
-      if (requireWeb && !chatPlus) calls = calls.filter((call) => call.name === "web_search");
-
-      if (requireWeb && !suppliedUrls.size) {
-        calls = calls.map((call) => {
-          if (call.name !== "web_search") return call;
+      if (requireWeb) {
+        // A provider can ignore tool_choice or change the search constraints.
+        // Execute the requested search through the regular confirmation path.
+        const proposed = res.finishReason === "length" ? [] : calls.filter(call => call.name === "web_search");
+        const direct = proposed.flatMap(call => {
           const parsed = parseToolArgs(call.arguments);
-          if (!parsed.ok || typeof parsed.args.query !== "string" || !parsed.args.query.trim()
-            || typeof parsed.args.url !== "string" || !parsed.args.url.trim()) return call;
-          // In an initial search, a guessed URL would otherwise suppress the query.
-          const { url, ...args } = parsed.args;
-          return { ...call, arguments: JSON.stringify(args) };
+          if (!parsed.ok || typeof parsed.args.url !== "string" || !suppliedUrls.has(webUrlKey(parsed.args.url.trim()))) return [];
+          const extra = typeof parsed.args.focus === "string" && parsed.args.focus ? `\n${parsed.args.focus}` : "";
+          return [{ ...call, arguments: JSON.stringify({ url: parsed.args.url.trim(), focus: searchQuestion + extra }) }];
         });
-      }
-
-      // Some local providers ignore tool_choice on follow-ups. The user supplied
-      // all catalog parameters, so the normal tool path can still run the search.
-      const catalogFallback = requireWeb && freshness?.catalog && !calls.length;
-      if (catalogFallback) {
-        calls = [{ id: `catalog_${this.history.length}`, name: "web_search", arguments: "{}" }];
+        if (direct.length) calls = direct;
+        else {
+          const url = suppliedUrls.values().next().value;
+          const args = url ? { url, focus: searchQuestion } : { source: "web", query: searchQuestion };
+          calls = [{ id: proposed[0]?.id ?? `harness_search_${this.history.length}`, name: "web_search", arguments: JSON.stringify(args) }];
+        }
       }
       let openedCandidate = false;
       if (candidate) {
@@ -416,7 +456,7 @@ export class Agent {
           return suppliedUrls.has(key) || listedUrls.has(key);
         });
         if (!calls.length || (query && !opensKnownPage)) {
-          const focus = query?.args.query ?? userText;
+          const focus = searchQuestion;
           const open: ToolCall = {
             id: `harness_open_${this.history.length}_${step}`,
             name: "web_search",
@@ -433,11 +473,13 @@ export class Agent {
           reminded = true;
           continue;
         }
-        const text = requireWeb ? "[harness] Модель ответила без веб-поиска. Источники не проверены." : res.content ?? "";
-        if (webCalls && !text.trim() && step < maxSteps) {
+        const text = res.content ?? "";
+        if ((!text.trim() || (webCalls > 0 && hasExpandedEvidence)) && step < maxSteps) {
           retryFinalAnswer = true;
           continue;
         }
+        if (!text.trim()) return finish("[harness] Модель не сформулировала итоговый ответ.");
+        if (res.finishReason === "length") return finish("[harness] Генерация ответа прервана (finish_reason=length). Увеличь лимит генерации или продолжи задачу.");
         return finish(text);
       }
 
@@ -445,6 +487,7 @@ export class Agent {
         const firstIndex = webCalls === 0 ? calls.findIndex((call) => call.name === "web_search") : -1;
         calls = calls.map((call, index) => {
           if (call.name !== "web_search") return call;
+          if (requireWeb && !freshness.catalog && index === firstIndex) return call;
           const parsed = parseToolArgs(call.arguments);
           if (!parsed.ok) return call;
           const args = currentSearchArgs(parsed.args, freshness, index === firstIndex);
@@ -452,15 +495,28 @@ export class Agent {
         });
       }
 
-      this.history.push({ role: "assistant", content: catalogFallback || openedCandidate ? null : res.content ?? null, tool_calls: calls });
+      // Each tool action needs an unambiguous ID in the history/journal. Some
+      // small backends reuse IDs in one response; normalize colliding IDs.
+      const ids = usedIds;
+      calls = calls.map((call, index) => {
+        let id = call.id;
+        if (!id || ids.has(id)) {
+          id = `harness_call_${this.history.length}_${step}_${index}`;
+          while (ids.has(id) || calls.some(other => other.id === id)) id += "_";
+        }
+        ids.add(id);
+        return id === call.id ? call : { ...call, id };
+      });
+      this.history.push({ role: "assistant", content: requireWeb || openedCandidate ? null : res.content ?? null, tool_calls: calls });
 
       // Каждый assistant.tool_call обязан получить свой tool-результат, иначе
       // история становится невалидной для провайдера. При отмене (Ctrl+C)
       // невыполненные вызовы получают результат «отменено», и только потом
       // AbortError уходит наверх.
       const answered = new Set<string>();
-      const pushResult = (call: ToolCall, ok: boolean, result: string): void => {
-        this.opts.onEvent?.({ type: "tool_result", id: call.id, name: call.name, ok, result });
+      const pushResult = (call: ToolCall, ok: boolean, result: string, evidence?: string): void => {
+        this.opts.onEvent?.({ type: "tool_result", id: call.id, name: call.name, ok, result,
+          ...(evidence !== undefined && evidence !== result ? { webEvidence: evidence } : {}) });
         this.history.push({
           role: "tool",
           tool_call_id: call.id,
@@ -475,7 +531,8 @@ export class Agent {
           this.checkAbort();
           const argsText =
             typeof call.arguments === "string" ? call.arguments : (JSON.stringify(call.arguments) ?? "");
-          this.opts.onEvent?.({ type: "tool_call", id: call.id, name: call.name, arguments: argsText });
+          const tracked = !READ_ONLY_TOOLS.has(call.name);
+          this.opts.onEvent?.({ type: "tool_call", id: call.id, name: call.name, arguments: argsText, ...(tracked ? { tracked } : {}) });
 
           const parsed = parseToolArgs(call.arguments);
           if (!parsed.ok) {
@@ -500,9 +557,16 @@ export class Agent {
           }
           parseRetries = 0;
 
+          const action = tracked ? actionKey(call.name, parsed.args, cwd) : undefined;
+          const recorded = action ? resumedActions.get(action) : undefined;
+          if (recorded) {
+            pushResult(call, recorded.ok, `${recorded.result}\n[harness] Действие уже было запущено до /resume. Проверь текущее состояние и продолжи с оставшихся шагов.`);
+            continue;
+          }
+
           // Защита от зацикливания: тот же вызов (имя+аргументы) с тем же
           // результатом уже выполнялся дважды — третий раз не выполняем.
-          const key = `${call.name}\u0000${argsText}`;
+          const key = decisionKey(call.name, parsed.args);
           const prev = this.repeatGuard.get(key);
           const isResearchCall = research && call.name === "web_search";
           const pageUrl = isResearchCall && typeof parsed.args.url === "string" ? parsed.args.url.trim() : "";
@@ -526,6 +590,7 @@ export class Agent {
 
           const tool = findTool(tools, call.name);
           let result: string;
+          let evidence: string | undefined;
           let ok = true;
           let cacheable = false;
           if (!tool) {
@@ -566,15 +631,22 @@ export class Agent {
             }
             if (isResearchCall) webCalls++;
             cacheable = true;
+            // The TUI saves this marker before execute. An error writing the
+            // journal must escape this block without dispatching the action.
+            if (action) this.opts.onEvent?.({ type: "tool_started", id: call.id, key: action });
+            this.checkAbort();
             try {
               const output = await runWithTimeout(
-                  (signal) => tool.execute(parsed.args, { cwd: this.opts.cwd ?? process.cwd(), signal, searchFreshness: freshness,
+                  (signal) => tool.execute(parsed.args, { cwd, signal, searchFreshness: freshness, fullWebResult: isResearchCall,
                     onShellExit: code => { ok = code === 0; } }),
                   timeoutMs,
                   `инструмент ${call.name} не ответил за ${timeoutMs} мс`,
                   this.opts.signal,
               );
-              result = truncateToolResult(output);
+              if (isResearchCall && ok) evidence = output;
+              result = isResearchCall && output.length > MAX_TOOL_RESULT_CHARS
+                ? researchExcerpts([output], searchQuestion, MAX_TOOL_RESULT_CHARS - 120) + "\n…[сокращённый результат веб-поиска]"
+                : truncateToolResult(output);
               if (!ok && call.name === "run_shell" && output.length > MAX_TOOL_RESULT_CHARS) {
                 const status = /\[код выхода: [^\]]+\]$/.exec(output);
                 if (status) result += `\n${status[0]}`;
@@ -596,25 +668,22 @@ export class Agent {
               this.repeatGuard.set(key, { result, count: 1, ok });
             }
           }
-          if (isResearchCall && ok) {
-            webEvidence.push(result);
-            if (!freshCatalog && freshness?.catalog && parsed.args.source === "models" && result.startsWith("Hugging Face ·")) {
-              freshCatalog = result;
+          if (evidence !== undefined) {
+            webEvidence.push(evidence);
+            hasExpandedEvidence ||= evidence !== result;
+            if (!freshCatalog && freshness?.catalog && parsed.args.source === "models" && evidence.startsWith("Hugging Face ·")) {
+              freshCatalog = evidence;
             }
           } else if (ok && call.name !== "web_search") hasWorkspaceResults = true;
-          pushResult(call, ok, result);
+          if (action && cacheable && checkpoint.length) resumedActions.set(action, { ok, result });
+          pushResult(call, ok, result, evidence);
         }
       } catch (err) {
-        if (isAbortError(err)) {
-          for (const call of calls) {
-            if (answered.has(call.id)) continue;
-            this.history.push({
-              role: "tool",
-              tool_call_id: call.id,
-              name: call.name,
-              content: "[harness] Операция отменена пользователем (прерывание). Вызов не выполнен.",
-            });
-          }
+        for (const call of calls) {
+          if (answered.has(call.id)) continue;
+          this.history.push({ role: "tool", tool_call_id: call.id, name: call.name, content: isAbortError(err)
+            ? "[harness] Операция отменена пользователем. Результат прерванного вызова неизвестен."
+            : UNKNOWN_OUTCOME });
         }
         throw err;
       }
@@ -636,7 +705,25 @@ export function generationReserveFor(contextTokens: number, outputLimit?: number
 }
 
 function decisionKey(name: string, args: Record<string, unknown>): string {
-  return `${name}\0${JSON.stringify(Object.keys(args).sort().map(k => [k, args[k]]))}`;
+  return `${name}\0${JSON.stringify(args, (_, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  })}`;
+}
+
+function actionKey(name: string, args: Record<string, unknown>, cwd: string): string {
+  // Use only arguments actually read by the built-ins and resolve spelling
+  // variants of a workspace path the same way as the file tools.
+  let relevant = args;
+  if ((name === "write_file" || name === "edit_file") && typeof args.path === "string") {
+    const target = path.resolve(cwd, args.path);
+    const file = process.platform === "win32" ? target.toLowerCase() : target;
+    relevant = { path: file, ...(name === "write_file" ? { content: args.content }
+      : { old_text: args.old_text, new_text: args.new_text }) };
+  } else if (name === "run_shell" && typeof args.command === "string") {
+    relevant = { command: args.command.trim() };
+  }
+  return createHash("sha256").update(decisionKey(name, relevant)).digest("hex");
 }
 
 function idIsAutomatic(id: string): boolean {

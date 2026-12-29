@@ -137,7 +137,10 @@ for (const n of [100, 1000]) {
 // E: HomeScreen-композиция и SessionScreen с отступами.
 lines.push(bench("E: render HomeScreen (пустая сессия)", () => {
   const { chat } = makeChat(200, 50);
-  chat.setHomeMeta("Normal · model · provider · effort high");
+  // Keep this benchmark on the current ChatView API. Home metadata is
+  // represented by the display model/provider and mode footer.
+  chat.setDisplayModel("model", "provider");
+  chat.setAgentMode("High");
   const t0 = performance.now();
   chat.screen.render();
   return performance.now() - t0;

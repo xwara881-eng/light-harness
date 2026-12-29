@@ -1,9 +1,11 @@
+import { quantities } from "./quantities.ts";
+
 // The final synthesis has no tool messages. Keep complete results while they fit.
 // When a smaller window requires excerpts, keep the source and rank whole lines.
 export function researchExcerpts(results: string[], question: string, limit: number): string {
   const terms = new Set(question.toLowerCase().match(/[\p{L}\d]{3,}/gu));
   const sources = [...new Set(results)].sort((a, b) => Number(b.startsWith("Источник: ")) - Number(a.startsWith("Источник: ")));
-  if (sources.join("\n\n").length <= limit) return sources.join("\n\n");
+  if (sources.reduce((size, source) => size + source.length + 2, -2) <= limit) return sources.join("\n\n");
   const blocks: string[] = [];
   let remaining = limit;
   for (const [i, source] of sources.entries()) {
@@ -36,7 +38,12 @@ export function researchExcerpts(results: string[], question: string, limit: num
 
 const link = /https?:\/\/[^\s<>\]"')]+/gi;
 export function linksInText(text: string): Set<string> {
-  return new Set((text.match(link) ?? []).map(webUrlKey));
+  return new Set([...text.matchAll(link)].map(match => {
+    const index = match.index ?? 0;
+    const format = /(?:\*{1,3}|_{1,3}|`+)$/.exec(text.slice(Math.max(0, index - 8), index))?.[0];
+    const url = match[0].replace(/[.,;:]+$/, "");
+    return webUrlKey(format && url.endsWith(format) ? url.slice(0, -format.length) : url);
+  }));
 }
 
 export function webUrlKey(raw: string): string {
@@ -98,7 +105,7 @@ export function requestedPages(question: string): number {
   return match ? Number(match[1]) || (/три|three/i.test(match[1]!) ? 3 : 2) : 0;
 }
 
-// Literal coverage is a diagnostic, not a verdict on derived calculations.
+// Compare normalized quantities against the collected source text.
 export function researchCheck(text: string, results: string[], minimum: number, attemptedPage = false): string {
   const pages = openedPages(results);
   const citations = linksInText(text);
@@ -107,15 +114,14 @@ export function researchCheck(text: string, results: string[], minimum: number, 
   else if (!pages.size) {
     if (attemptedPage) notes.push("Ни одну страницу не удалось прочитать. Проверьте сведения по первоисточникам.");
     else if (results.some(result => searchLinks(result).length)) notes.push("Страницы не открывались. Сведения в поисковой выдаче не сверены с первоисточниками.");
+    else if (!results.length) notes.push("Источники не проверены. Веб-поиск не вернул данных.");
   }
   const addresses = sourceAddresses(results);
   const missing = [...citations].filter(url => !addresses.has(url));
   if (missing.length) notes.push(`Ссылок без прямого открытия — ${missing.length} из ${citations.size}.`);
   if (pages.size && !citations.size) notes.push("В ответе нет полных ссылок на открытые страницы.");
-  const values = (s: string) => new Set((s.replace(link, "").match(/(?<![\d.,])[−+-]?\d+(?:[.,]\d+)?\s*%|(?<![\d.,])\d+[.,]\d+(?![.,]\d)/g) ?? [])
-    .map(n => n.replace(/\s|^\+/g, "").replace(",", ".").replace("−", "-")));
-  const found = values(results.join("\n"));
-  const unmatched = [...values(text)].filter(n => !found.has(n));
+  const found = quantities(results.join("\n"));
+  const unmatched = [...quantities(text)].flatMap(([key, label]) => found.has(key) ? [] : [label]);
   if (unmatched.length) notes.push(`В полученных фрагментах нет точных значений ${unmatched.slice(0, 6).join(", ")}. Проверьте расчёты.`);
   return notes.length ? `\n\n[Проверка источников] ${notes.join(" ")}` : "";
 }
