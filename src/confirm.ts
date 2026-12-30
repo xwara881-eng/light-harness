@@ -27,7 +27,7 @@ export const CONFIRM_LABELS: Record<ConfirmMode, string> = {
   auto: "Все доступные инструменты автоматически",
   custom: "Настроить каждый инструмент",
 };
-export const CONFIRM_TOOLS = ["run_shell", "write_file", "edit_file", "web_search", "read_file", "list_dir", "glob_files", "search_files"] as const;
+export const CONFIRM_TOOLS = ["run_shell", "write_file", "edit_file", "web_search", "read_file", "list_dir", "glob_files", "search_files", "calculate"] as const;
 export type ConfirmTool = typeof CONFIRM_TOOLS[number];
 export const CONFIRM_RULES = ["ask", "allow", "deny"] as const;
 export type ConfirmRule = typeof CONFIRM_RULES[number];

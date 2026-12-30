@@ -10,7 +10,7 @@ import { Agent, generationReserveFor, isToolEvent } from "../agent/loop.ts";
 import type { ChatMessage } from "../types.ts";
 import { droppedImagePaths, imageFileArgs, imageLabel, pickImageFiles, readClipboard, readImages, withoutImages } from "../images.ts";
 import type { AgentEvent } from "../agent/loop.ts";
-import { AGENT_MODES, WEB_RESEARCH_CALL_LIMIT, MODE_MAX_STEPS, agentModeLabel, parseAgentMode, systemPromptForMode, usesWebResearch, type AgentMode } from "../agent/modes.ts";
+import { AGENT_MODES, WEB_RESEARCH_CALL_LIMIT, MAX_AGENT_STEPS, MODE_MAX_STEPS, agentModeLabel, parseAgentMode, systemPromptForMode, usesWebResearch, type AgentMode } from "../agent/modes.ts";
 import {
   activeRules, changeConfirmPolicy, confirmationGate, confirmStatus, describeCall, parseConfirmAnswer, resolveConfirmPolicy,
   CONFIRM_HELP, CONFIRM_LABELS, CONFIRM_MODES, CONFIRM_RULES, CONFIRM_TOOLS, RULE_LABELS,
@@ -20,9 +20,10 @@ import { ROLE_OVERHEAD_TOKENS, TEMPLATE_BASE_TOKENS, serializeMessage } from "..
 import { estimateTokens } from "../agent/tokens.ts";
 import { modeTools, toolSpecs } from "../tools/registry.ts";
 import { createWebSearchTool, parseSearchProvider, resolveWebSearchSettings, SEARCH_PROVIDERS, webSearchStatus, type SearchProvider } from "../tools/web.ts";
-import { resolveProviderFromEnv, isLocalBaseUrl, listModels, loadedContextTokens, loadedModelIds, type ResolvedProvider } from "../llm/resolve.ts";
+import { resolveProviderFromEnv, providerKey, isLocalBaseUrl, listModels, loadedContextTokens, loadedModelIds, type ResolvedProvider } from "../llm/resolve.ts";
 import { sameServerOrigin } from "../llm/urls.ts";
 import { normalizeProtocol, PROTOCOL_HINT } from "../llm/protocol.ts";
+import { STRATA_URL } from "../llm/strata.ts";
 import { ChatView, type TranscriptView } from "./chatview.ts";
 import { Jobs } from "./jobs.ts";
 import { ScreenInput, type ImagePrompt } from "./screen-input.ts";
@@ -553,6 +554,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     streamedSegment = "";
     renderer.waiting(true);
     const agent = sessionAgent;
+    if (previous) agent.prepareResume();
     agent.opts.signal = controller.signal;
     try {
       const answer = await agent.send(text, prompt?.images, checkpoint, previous?.resumePrompt !== undefined);
@@ -567,8 +569,7 @@ export async function startTui(io: TuiIo): Promise<void> {
         turn.note = displayed;
       }
       turn.state = answer.startsWith("[harness]") ? "error" : "done";
-      if (turn.state === "done") savedSession.context = savedContext(agent.history.slice(1));
-      else sessionAgent = makeAgent(false);
+      savedSession.context = savedContext(agent.history.slice(1));
     } catch (err) {
       renderer.waiting(false);
       renderer.endStream();
@@ -1142,6 +1143,7 @@ export async function startTui(io: TuiIo): Promise<void> {
 
   // ---- мастер первого запуска и /model ----
   interface WizardState {
+    strata?: boolean;
     stage: "backend" | "url" | "key" | "protocol" | "models" | "manual-id";
     url: string;
     ids: string[];
@@ -1160,7 +1162,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     renderer.banner({ name: "Light Harness", version: "1.0", model: "Настройка", cwd: workspaceRoot, connection: "" });
     // Пустой Enter в шагах мастера принимает значение по умолчанию (L05).
     editor.enterWizardMode();
-    renderer.system("бэкенд: 1) LM Studio (:1234)  2) llama.cpp (:8080)  3) другой OpenAI-compatible");
+    renderer.system("бэкенд: 1) LM Studio (:1234)  2) llama.cpp (:8080)  3) другой OpenAI-compatible  4) Strata (:8080)");
   }
 
   /** Финализация: сохранить модель/бэкенд, пересоздать провайдера (история сохраняется). */
@@ -1168,7 +1170,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (!wiz) return;
     settings.model = id;
     settings.baseUrl = wiz.url;
-    settings.backend = wiz.url.includes(":1234") ? "lmstudio" : "openai";
+    settings.backend = wiz.strata ? "strata" : wiz.url.includes(":1234") ? "lmstudio" : "openai";
     if (wiz.apiKey) settings.apiKey = wiz.apiKey;
     else clearApiKey();
     settings.protocol = wiz.protocol;
@@ -1200,7 +1202,8 @@ export async function startTui(io: TuiIo): Promise<void> {
     let httpError: string | null = null;
     try {
       // throwOnError: показываем пользователю настоящую HTTP-ошибку (пункт 6).
-      ids = await listModels(current.url, current.apiKey, { throwOnError: true, signal: lookup.signal });
+      const key = providerKey(current.strata ? "strata" : "openai", current.url, current.apiKey);
+      ids = await listModels(current.url, key, { throwOnError: true, signal: lookup.signal });
     } catch (err) {
       ids = null;
       httpError = err instanceof Error ? err.message : String(err);
@@ -1239,8 +1242,13 @@ export async function startTui(io: TuiIo): Promise<void> {
       if (n === 1) wiz.url = "http://127.0.0.1:1234/v1";
       else if (n === 2) wiz.url = "http://127.0.0.1:8080/v1";
       else if (n === 3) wiz.needsKey = true;
+      else if (n === 4) {
+        wiz.strata = true;
+        wiz.url = STRATA_URL;
+        wiz.apiKey = undefined;
+      }
       else {
-        renderer.system("введите 1, 2 или 3 (пустой Enter — по умолчанию 1)", "yellow");
+        renderer.system("введите 1, 2, 3 или 4 (пустой Enter — по умолчанию 1)", "yellow");
         return;
       }
       wiz.stage = "url";
@@ -1974,7 +1982,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     let err: string | null = null;
     let loaded: Set<string> | undefined;
     try {
-      ids = await listModels(settings.baseUrl, settings.apiKey, {
+      ids = await listModels(settings.baseUrl, providerKey(settings.backend, settings.baseUrl, settings.apiKey), {
         throwOnError: true,
         signal: listAc.signal,
       });
@@ -2117,7 +2125,7 @@ export async function startTui(io: TuiIo): Promise<void> {
     "add:llamacpp": { name: "llama-cpp", backend: "openai", baseUrl: "http://127.0.0.1:8080/v1", needsKey: false, askUrl: false },
     "add:ollama": { name: "ollama", backend: "ollama", baseUrl: "http://127.0.0.1:11434/v1", needsKey: false, askUrl: false },
     // Strata: URL спрашиваем (дефолт как в resolve.ts), ключ — из ~/.strata.
-    "add:strata": { name: "strata", backend: "strata", baseUrl: "http://127.0.0.1:1234/v1", needsKey: true, askUrl: true },
+    "add:strata": { name: "strata", backend: "strata", baseUrl: STRATA_URL, needsKey: true, askUrl: true },
   };
 
   async function handleAddProvider(value: string): Promise<void> {
@@ -2140,7 +2148,7 @@ export async function startTui(io: TuiIo): Promise<void> {
       if (preset.askUrl) {
         // Цепочка: URL → ключ → модель (каждый шаг через requestInput;
         // handleLine не чистит pendingInput, если onText зацепил следующий).
-        requestInput("URL сервера Strata (пустой Enter — http://127.0.0.1:1234/v1):", (url) => {
+        requestInput(`URL сервера Strata (пустой Enter — ${STRATA_URL}):`, (url) => {
           if (url && !/^https?:\/\/\S+$/i.test(url)) {
             renderer.system("URL должен начинаться с http:// или https://", "yellow");
             return "retry";
@@ -2219,7 +2227,8 @@ export async function startTui(io: TuiIo): Promise<void> {
     let ids: string[] | null = null;
     let err: string | null = null;
     try {
-      ids = await listModels(st.baseUrl, st.apiKey, { throwOnError: true, signal: listAc.signal });
+      const key = providerKey(st.backend, st.baseUrl, st.apiKey);
+      ids = await listModels(st.baseUrl, key, { throwOnError: true, signal: listAc.signal });
     } catch (e) {
       err = e instanceof Error ? e.message : String(e);
     } finally {
@@ -2430,8 +2439,8 @@ export async function startTui(io: TuiIo): Promise<void> {
     if (input.toLowerCase() === "auto") return true;
     const value = Number(input);
     const maxSteps = key === "maxSteps";
-    if (Number.isSafeInteger(value) && value > 0 && (!maxSteps || value <= 100)) return true;
-    renderer.system(`${MANUAL_SETTINGS[key]} · ${maxSteps ? "целое число от 1 до 100" : "целое число >0"}`, "yellow");
+    if (Number.isSafeInteger(value) && value > 0 && (!maxSteps || value <= MAX_AGENT_STEPS)) return true;
+    renderer.system(`${MANUAL_SETTINGS[key]} · ${maxSteps ? `целое число от 1 до ${MAX_AGENT_STEPS}` : "целое число >0"}`, "yellow");
     return false;
   }
 

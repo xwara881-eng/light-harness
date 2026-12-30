@@ -137,7 +137,10 @@ export const readFileTool: Tool = {
   },
   async execute(args, ctx) {
     const abs = await safePath(ctx, args["path"]);
-    const { text } = await readBoundedText(abs, ctx.signal);
+    const { text } = await readBoundedText(abs, ctx.signal).catch(error => {
+      if (error?.code !== "ENOENT") throw error;
+      throw new Error(`Файл не найден (ENOENT): ${args.path}. Проверь путь через list_dir или попроси пользователя указать его.`);
+    });
     if (!text) return "(пустой файл)";
     const lines = text.split("\n");
     const offsetRaw = args["offset"];
@@ -211,7 +214,7 @@ export const readFileTool: Tool = {
 export const writeFileTool: Tool = {
   spec: {
     name: "write_file",
-    description: "Create or overwrite a file and create missing parent folders.",
+    description: "Create a file or replace it entirely.",
     parameters: {
       type: "object",
       properties: {
@@ -236,7 +239,7 @@ export const writeFileTool: Tool = {
 export const editFileTool: Tool = {
   spec: {
     name: "edit_file",
-    description: "Replace an exact, unique fragment in a file.",
+    description: "Replace only the requested unique fragment.",
     parameters: {
       type: "object",
       properties: {
@@ -277,22 +280,24 @@ export const editFileTool: Tool = {
 export const listDirTool: Tool = {
   spec: {
     name: "list_dir",
-    description: "Списывает папку рабочей области (рекурсивно, до 500 записей, без node_modules/.git).",
+    description: "List workspace files recursively (up to 500 entries). Use once to locate a missing file instead of guessing paths.",
     parameters: {
       type: "object",
       properties: { path: { type: "string", description: "Папка относительно рабочей области (по умолчанию корень)" } },
     },
   },
   async execute(args, ctx) {
-    const abs = await safePath(ctx, typeof args["path"] === "string" ? args["path"] : ".");
+    const abs = await safePath(ctx, typeof args["path"] === "string" && args["path"].trim() ? args["path"] : ".");
     const out: string[] = [];
     const skip = new Set(["node_modules", ".git", "dist", ".strata"]);
     async function walk(dir: string, prefix: string, depth: number): Promise<void> {
       if (out.length >= 500 || depth > 6) return;
       let entries;
       try {
+        ctx.signal?.throwIfAborted();
         entries = await fs.readdir(dir, { withFileTypes: true });
-      } catch {
+      } catch (error) {
+        if (depth === 0 || ctx.signal?.aborted) throw error;
         return;
       }
       for (const e of entries) {

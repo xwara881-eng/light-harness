@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Agent } from "../src/agent/loop.ts";
+import { Agent, isToolEvent } from "../src/agent/loop.ts";
 import type { AgentEvent } from "../src/agent/loop.ts";
 import { builtinTools } from "../src/tools/registry.ts";
 import { runShellTool } from "../src/tools/shell.ts";
@@ -21,6 +21,27 @@ function makeAgent(responses: ProviderResponse[], cwd?: string) {
   });
   return { agent, provider, events };
 }
+
+test("follow-ups retain observations after truncation and /resume replays the journal only once", async () => {
+  for (const resume of [false, true]) {
+    const { agent, events } = makeAgent([
+      toolCallResponse("read_file", { path: "bench.txt" }),
+      { content: "partial", finishReason: "length", tool_calls: [] },
+      textResponse("ok"),
+    ]);
+    writeFileSync(path.join(agent.opts.cwd!, "bench.txt"), "A=10 B=20");
+    assert.match(await agent.send("read bench.txt"), /length/);
+    if (resume) {
+      agent.prepareResume();
+      await agent.send("read bench.txt", [], events.filter(isToolEvent));
+    } else {
+      await agent.send("how much better?");
+    }
+    assert.equal(agent.history.filter(m => m.role === "user").length, resume ? 1 : 2);
+    assert.equal(agent.history.filter(m => m.role === "tool").length, 1);
+    assert.ok(agent.history.some(m => m.role === "tool" && m.content === "A=10 B=20"));
+  }
+});
 
 test("reasoning провайдера — служебное событие, в историю не попадает", async () => {
   const { agent, events } = makeAgent([
@@ -147,7 +168,7 @@ test("битые аргументы подряд: ретраи не сбрасы
   assert.ok(answer.includes("несколько раз"));
 });
 
-test("лимит шагов срабатывает на зациклившемся вызове", async () => {
+test("после серии неудачных вызовов агент запрашивает итог без инструментов", async () => {
   const { agent } = makeAgent([
     toolCallResponse("read_file", { path: "нет-такого-1.txt" }, "c1"),
     toolCallResponse("read_file", { path: "нет-такого-2.txt" }, "c2"),
@@ -160,7 +181,7 @@ test("лимит шагов срабатывает на зациклившемс
   ]);
   const answer = await agent.send("ну и зациклись");
   assert.ok(answer.startsWith("[harness] Остановлен"));
-  assert.ok(answer.includes("лимит шагов"));
+  assert.equal(agent.history.filter(m => m.role === "tool").length, 3);
 });
 
 test("защита от цикла: одинаковые вызовы с тем же результатом не выполняются бесконечно", async () => {

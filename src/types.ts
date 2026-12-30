@@ -47,6 +47,8 @@ export interface SearchFreshness {
   inheritedQuestion?: string;
 }
 
+export type WebPageCache = Map<string, { source: string; text: string; pdf: boolean }>;
+
 export interface ToolContext {
   /** Корень рабочей области; все файловые инструменты confined в него. */
   cwd: string;
@@ -55,6 +57,8 @@ export interface ToolContext {
   searchFreshness?: SearchFreshness;
   /** Research keeps a bounded source extract outside the tool message. */
   fullWebResult?: boolean;
+  /** Parsed public pages shared only by tool calls within a single user turn. */
+  webPages?: WebPageCache;
   onShellExit?: (code: number | null) => void;
 }
 

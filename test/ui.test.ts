@@ -340,7 +340,8 @@ test("config: round-trip и приоритет env над конфигом", () 
     assert.equal(malformed.HARNESS_MAX_OUTPUT_TOKENS, undefined);
 
     assert.equal(resolveSettings({}, { HARNESS_CTX: "0" }).contextTokens, 0);
-    assert.equal(resolveSettings({}, { HARNESS_MAX_STEPS: "101" }).maxSteps, undefined);
+    assert.equal(resolveSettings({}, { HARNESS_MAX_STEPS: "1024" }).maxSteps, 1024);
+    assert.equal(resolveSettings({}, { HARNESS_MAX_STEPS: "1025" }).maxSteps, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

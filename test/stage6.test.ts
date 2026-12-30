@@ -6,7 +6,7 @@ import path from "node:path";
 import { Agent } from "../src/agent/loop.ts";
 import { createMockProvider, toolCallResponse, textResponse } from "../src/llm/mock.ts";
 import { currentSearchArgs, searchFreshness } from "../src/agent/freshness.ts";
-import { AGENT_MODES, systemPromptForMode } from "../src/agent/modes.ts";
+import { AGENT_MODES, MODE_MAX_STEPS, systemPromptForMode } from "../src/agent/modes.ts";
 import { loadedContextTokens, loadedModelIds, listModels } from "../src/llm/resolve.ts";
 import { builtinTools, toolSpecs } from "../src/tools/registry.ts";
 import { resolveSettings } from "../src/ui/config.ts";
@@ -17,6 +17,14 @@ test("mode defaults to Normal and validates config and environment", () => {
   assert.equal(resolveSettings({ mode: "high" }, { HARNESS_MODE: " Minimal " }).mode, "minimal");
   assert.equal(resolveSettings({ mode: "high" }, { HARNESS_MODE: "invalid" }).mode, "high");
   assert.equal(resolveSettings({}, { HARNESS_MODE: "Chat Plus" }).mode, "chat-plus");
+});
+
+test("normal mode does not dispatch a web request for a workspace file, even if the model invents one", async () => {
+  const web = builtinTools().find(tool => tool.spec.name === "web_search")!;
+  const provider = createMockProvider([toolCallResponse("web_search", { query: "cart.mjs" }), textResponse("ok")]);
+  const agent = new Agent(provider, [{ ...web, async execute() { assert.fail("unexpected web request"); } }], { mode: "normal" });
+  assert.equal(await agent.send("проверь cart.mjs"), "ok");
+  assert.match(agent.history.find(m => m.role === "tool")?.content ?? "", /локальные данные/);
 });
 
 test("changing mode replaces the only system message, preserves history and honors the turn boundary", async () => {
@@ -82,7 +90,7 @@ for (const mode of AGENT_MODES) {
       const agent = new Agent({
         name: "test",
         async chat(messages: ChatMessage[], specs: ToolSpec[]) {
-          assert.deepEqual(specs, toolSpecs(tools));
+          assert.deepEqual(specs, toolSpecs(tools).filter(tool => mode !== "normal" || tool.name !== "web_search"));
           assert.equal(messages.filter((message) => message.role === "system").length, 1);
           assert.equal(messages[0]!.content, systemPromptForMode(mode));
           assert.ok(messages.some((message) => message.role === "user" && message.content === "edit fixture"));
@@ -173,16 +181,16 @@ test("mode switch increases sequential calls and keeps the explicit step overrid
   const read = builtinTools().find((tool) => tool.spec.name === "read_file")!;
   const execute = async () => { calls++; return "source"; };
   const agent = new Agent({ name: "test", async chat(_messages, specs) {
-    if (!specs.length || calls === 47) return { content: "done", tool_calls: [] };
+    if (!specs.length || calls === MODE_MAX_STEPS.normal + 1) return { content: "done", tool_calls: [] };
     const name = specs.some((spec) => spec.name === "read_file") ? "read_file" : "web_search";
     return { content: null, tool_calls: [{ name, id: String(calls), arguments: JSON.stringify({ path: `file-${calls}`, query: `topic ${calls}` }) }] };
   } }, [{ ...web, execute }, { ...read, execute }], { mode: "normal" });
   assert.match(await agent.send("task"), /лимит шагов/);
-  assert.equal(calls, 12);
+  assert.equal(calls, MODE_MAX_STEPS.normal);
   agent.setMode("high");
   calls = 0;
   assert.equal(await agent.send("task"), "done");
-  assert.equal(calls, 47);
+  assert.equal(calls, MODE_MAX_STEPS.normal + 1);
   agent.setMode("chat-plus");
   calls = 0;
   assert.equal(await agent.send("task"), "done");

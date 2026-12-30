@@ -456,6 +456,21 @@ test("отмена по AbortSignal: запрос не уходит", async () =
   assert.equal(fetched, false);
 });
 
+test("page cache ignores anchors, preserves query parameters and never caches failures", async () => {
+  let downloads = 0;
+  const tool = makeTool(() => htmlResponse(++downloads === 1 ? "error" : "success", downloads === 1 ? 503 : 200));
+  const ctx = { cwd: process.cwd(), webPages: new Map() };
+  const url = "https://example.com/report?year=2024";
+  await assert.rejects(tool.execute({ url }, ctx), /503/);
+  await tool.execute({ url }, ctx);
+  const cached = await tool.execute({ url: url + "#section" }, ctx);
+  assert.match(cached, /success/);
+  assert.equal(downloads, 2);
+  await tool.execute({ url: "https://example.com/report?year=2025" }, ctx);
+  assert.equal(downloads, 3);
+  await assert.rejects(tool.execute({ url }, { ...ctx, signal: AbortSignal.abort() }), { name: "AbortError" });
+});
+
 test("открытие страницы: HTML очищен, маркер недоверенности на месте", async () => {
   const tool = makeTool(async () =>
     htmlResponse(

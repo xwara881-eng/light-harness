@@ -45,6 +45,35 @@ test("resume blocks both a completed write and an interrupted shell, while allow
   assert.ok(events.some(e => e.type === "tool_result" && e.id === "repeat-shell" && /Outcome unknown/.test(e.result)));
 });
 
+test("one turn reuses page text for different focuses, the next turn fetches a fresh copy", async () => {
+  const url = "https://example.org/report";
+  let downloads = 0;
+  const web = createWebSearchTool({
+    lookupImpl: async () => [{ address: "93.184.215.14", family: 4 }],
+    fetchImpl: async () => {
+      downloads++;
+      const body = `<p>alpha ${"a".repeat(300)}</p>${"<p>background</p>".repeat(2200)}<p>omega ${"b".repeat(300)}</p>`;
+      return new Response(body, { headers: { "content-type": "text/html" } });
+    },
+  });
+  const provider = createMockProvider([
+    toolCallResponse("web_search", { url, focus: "alpha" }),
+    toolCallResponse("web_search", { url, focus: "omega" }),
+    textResponse(url),
+    toolCallResponse("web_search", { url, focus: "omega" }),
+    textResponse(url),
+  ]);
+  const agent = new Agent(provider, [web], { mode: "chat-plus" });
+  await agent.send("Compare alpha and omega");
+  assert.equal(downloads, 1);
+  const results = agent.history.filter(m => m.role === "tool");
+  assert.match(results[0]!.content!, /alpha/);
+  assert.match(results[1]!.content!, /omega/);
+  assert.ok(results.every(m => m.content!.includes("недоверенное")));
+  await agent.send("Check again");
+  assert.equal(downloads, 2);
+});
+
 test("web evidence survives the bounded tool message and a persisted resume checkpoint", async () => {
   const events: ToolEvent[] = [];
   const source = "https://example.org/report";

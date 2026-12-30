@@ -7,16 +7,15 @@ import { searchFilesTool } from "./search.ts";
 import { MODE_TOOL_NAMES, type AgentMode } from "../agent/modes.ts";
 import { runShellTool } from "./shell.ts";
 import { webSearchTool } from "./web.ts";
+import { calculateTool } from "./calculate.ts";
 
 export function builtinTools(webTool = webSearchTool): Tool[] {
-  // Ровно 5 инструментов: меньше инструментов — меньше контекста и меньше
-  // соблазна для локальной модели ошибиться. Код list_dir/search_files
-  // сохранён в fs.ts/search.ts, но в реестр намеренно не включён.
+  // Базовый набор для прямых вызовов API. CLI и TUI выбирают инструменты через modeTools.
   return [readFileTool, writeFileTool, editFileTool, runShellTool, webTool];
 }
 
 export function modeTools(mode: AgentMode, webTool = webSearchTool): Tool[] {
-  return [...builtinTools(webTool), globFilesTool, searchFilesTool, listDirTool]
+  return [...builtinTools(webTool), globFilesTool, searchFilesTool, listDirTool, calculateTool]
     .filter((tool) => MODE_TOOL_NAMES[mode].includes(tool.spec.name));
 }
 

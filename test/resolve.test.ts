@@ -31,6 +31,20 @@ const LMSTUDIO_ENV = {
   HARNESS_BASE_URL: "http://127.0.0.1:1234/v1",
 } as NodeJS.ProcessEnv;
 
+test("Strata discovers a model at port 8080 using the configured API key", async t => {
+  const fetchBefore = globalThis.fetch;
+  t.after(() => { globalThis.fetch = fetchBefore; });
+  let discovered = false;
+  globalThis.fetch = async (input, init) => {
+    if (String(input) !== "http://127.0.0.1:8080/v1/models") return new Response(null, { status: 404 });
+    discovered = new Headers(init?.headers).get("authorization") === "Bearer test-key";
+    return Response.json({ data: [{ id: "inkling" }] });
+  };
+  const result = await resolveProviderFromEnv({ HARNESS_PROVIDER: "strata", HARNESS_API_KEY: "test-key" });
+  assert.equal(result.model, "inkling");
+  assert.ok(discovered);
+});
+
 test("listModels читает GET /v1/models", async () => {
   const stub = stubFetch({
     "/v1/models": () => Response.json({ data: [{ id: "qwen3-4b" }, { id: "gemma" }] }),

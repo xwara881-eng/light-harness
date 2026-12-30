@@ -243,7 +243,11 @@ test("plain /exit and SIGTERM release stdin even when the pipe producer stays op
         const closed=once(child,"close",{signal:ac.signal});
         if(close==="/exit")child.stdin!.write("/exit\n");else child.kill("SIGTERM");
         const result=await Promise.race([closed,delay(2500,undefined,{signal:ac.signal}).then(()=>["timeout"])]);
-        assert.equal(result[0],close==="/exit"?0:143,`${close} did not exit with pipe open`);
+        if (close === "SIGTERM" && process.platform === "win32") {
+          assert.deepEqual(result, [null, "SIGTERM"]);
+        } else {
+          assert.equal(result[0],close==="/exit"?0:143,`${close} did not exit with pipe open`);
+        }
       } finally {ac.abort();child.stdin!.destroy();if(child.exitCode===null&&child.signalCode===null)child.kill("SIGKILL");}
     }
   } finally {rmSync(dir,{recursive:true,force:true});}

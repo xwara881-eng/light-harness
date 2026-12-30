@@ -9,7 +9,8 @@ import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { DEFAULT_AGENT_MODE, parseAgentMode, type AgentMode } from "../agent/modes.ts";
+import { DEFAULT_AGENT_MODE, MAX_AGENT_STEPS, parseAgentMode, type AgentMode } from "../agent/modes.ts";
+import { STRATA_URL } from "../llm/strata.ts";
 import type { SearchProvider } from "../tools/web.ts";
 import type { ConfirmMode, ToolRules } from "../confirm.ts";
 import { resolveIconMode } from "./glyphs.ts";
@@ -188,7 +189,7 @@ const DEFAULT_URLS: Record<string, string> = {
   lmstudio: "http://127.0.0.1:1234/v1",
   "llama.cpp": "http://127.0.0.1:8080/v1",
   ollama: "http://localhost:11434/v1",
-  strata: "http://127.0.0.1:1234/v1",
+  strata: STRATA_URL,
   openai: "http://127.0.0.1:8080/v1",
 };
 
@@ -217,7 +218,7 @@ export function resolveSettings(
   const contextTokens = nonNegativeInteger(ctxEnv) ?? nonNegativeInteger(prov?.contextTokens ?? cfg.contextTokens);
   const maxSteps = [env["HARNESS_MAX_STEPS"], cfg.maxSteps]
     .map(positiveInteger)
-    .find((value) => value !== undefined && value <= 100);
+    .find((value) => value !== undefined && value <= MAX_AGENT_STEPS);
   const maxOutputTokens = positiveInteger(maxOutEnv) ?? positiveInteger(prov?.maxOutputTokens ?? cfg.maxOutputTokens);
   return {
     mode: parseAgentMode(env["HARNESS_MODE"]) ?? parseAgentMode(cfg.mode) ?? DEFAULT_AGENT_MODE,

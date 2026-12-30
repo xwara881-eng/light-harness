@@ -1,6 +1,6 @@
 # Использование CLI
 
-Актуальная версия исходников — `1.0.0-rc.6` (`package.json`). Требуется Node.js **23.6 или новее**. Внешние npm-зависимости не нужны.
+Актуальная версия исходников — `1.0.0-rc.6.2` (`package.json`). Требуется Node.js **23.6 или новее**. Внешние npm-зависимости не нужны.
 
 ## Запуск и флаги
 
@@ -81,7 +81,7 @@ bash scripts/install.sh
 - `reasoningEffort` — `minimal`, `low`, `medium`, `high` или `none`;
 - `store` — `auto`, `true` или `false`;
 - `contextTokens`, `maxOutputTokens` — автоматический режим или числовое значение;
-- `maxSteps` — `auto` или целое от 1 до 100;
+- `maxSteps` — `auto` или целое от 1 до 1024. По умолчанию 64 шага в minimal, 128 в normal и Chat Plus, 256 в high. Предел веб-вызовов в исследовательских режимах — 24;
 - `icons` — `auto`, `nerd` или `ascii`.
 
 Примеры:
@@ -121,17 +121,17 @@ HARNESS_PROVIDER=openai HARNESS_BASE_URL=http://127.0.0.1:8080/v1 HARNESS_MODEL=
 |---|---|
 | `HARNESS_CONFIG` | Путь к файлу конфигурации. |
 | `HARNESS_CONFIG_DIR` | Каталог конфигурации; файл называется `config.json`. Игнорируется, если задан `HARNESS_CONFIG`. |
-| `HARNESS_PROVIDER` | `lmstudio`, `openai`, `ollama`, `strata` или `mock`. |
+| `HARNESS_PROVIDER` | `lmstudio`, `openai`, `ollama`, `strata` или `mock`. Для Strata по умолчанию используется `http://127.0.0.1:8080/v1`. |
 | `HARNESS_BASE_URL` | Базовый URL API, например `http://127.0.0.1:1234/v1`. |
 | `HARNESS_MODEL` | ID модели; если не задан, используется первая модель из `GET /v1/models`. |
-| `HARNESS_API_KEY` | Bearer-ключ API. Для Strata перекрывает ключ из её локального `state.json`. |
+| `HARNESS_API_KEY` | Bearer-ключ API. Для локального сервера Strata перекрывает ключ из `state.json`. |
 | `HARNESS_PROTOCOL` | `auto` (значение по умолчанию), `chat-completions` или `responses`; также принимается старое значение `chat`. В `auto` переход на Responses API происходит только при соответствующем отказе Chat Completions. |
 | `HARNESS_REASONING_EFFORT` | Уровень reasoning, передаваемый Responses API. |
 | `HARNESS_STORE` | `1` включает, `0` выключает параметр `store` для Responses API. |
 | `HARNESS_USER_AGENT` | Дополнительный HTTP User-Agent. |
 | `HARNESS_CTX` | Размер окна контекста в токенах; `0` отключает ограничение. Если не задан, локальный сервер может сообщить размер окна. |
 | `HARNESS_MAX_OUTPUT_TOKENS` | Положительный лимит выходных токенов. Старый алиас в резолвере — `HARNESS_MAX_TOKENS`. |
-| `HARNESS_MAX_STEPS` | Общий предел шагов агента: целое от 1 до 100. Перекрывает лимит режима. |
+| `HARNESS_MAX_STEPS` | Общий предел шагов агента: целое от 1 до 1024. Перекрывает лимит режима. |
 | `HARNESS_MODE` | `minimal`, `normal`, `high` или `chat-plus`. По умолчанию `normal`. |
 | `HARNESS_STREAM` | Значение `0` отключает потоковую выдачу модели. |
 | `HARNESS_PLAIN` | Значение `1` принудительно включает plain-режим. |

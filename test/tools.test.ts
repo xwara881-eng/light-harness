@@ -6,6 +6,16 @@ import path from "node:path";
 import { builtinTools, findTool, toolSpecs } from "../src/tools/registry.ts";
 import { editFileTool, readFileTool, writeFileTool } from "../src/tools/fs.ts";
 import { runShellTool } from "../src/tools/shell.ts";
+import { calculateTool } from "../src/tools/calculate.ts";
+
+test("calculate groups arithmetic without executing arbitrary expressions", async () => {
+  const ctx = { cwd: process.cwd() };
+  const result = await calculateTool.execute({ expressions: ["560+790-190+430", "(380+210)*2", "-1.2+0.2"] }, ctx);
+  assert.equal(result, "560+790-190+430 = 1590\n(380+210)*2 = 1180\n-1.2+0.2 = -1");
+  for (const expression of ["1/0", "1+(2", "2 3", "process.exit()", "2*3;4"]) {
+    await assert.rejects(calculateTool.execute({ expressions: [expression] }, ctx));
+  }
+});
 
 function tmpCwd(): string {
   return mkdtempSync(path.join(tmpdir(), "harness-test-"));

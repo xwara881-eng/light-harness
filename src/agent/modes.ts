@@ -4,16 +4,17 @@ export const AGENT_MODES = ["minimal", "normal", "high", "chat-plus"] as const;
 export type AgentMode = (typeof AGENT_MODES)[number];
 export const DEFAULT_AGENT_MODE: AgentMode = "normal";
 export const WEB_RESEARCH_CALL_LIMIT = 24;
+export const MAX_AGENT_STEPS = 1024;
 export const MODE_MAX_STEPS: Record<AgentMode, number> = {
-  minimal: 12,
-  normal: 12,
-  high: 48,
-  "chat-plus": WEB_RESEARCH_CALL_LIMIT + 1, // leave one generation for a final answer
+  minimal: 64,
+  normal: 128,
+  high: 256,
+  "chat-plus": 128,
 };
 export const MODE_TOOL_NAMES: Record<AgentMode, readonly string[]> = {
   minimal: ["read_file"],
-  normal: ["read_file", "write_file", "edit_file", "web_search"],
-  high: ["read_file", "write_file", "edit_file", "web_search", "run_shell", "glob_files", "search_files", "list_dir"],
+  normal: ["read_file", "write_file", "edit_file", "list_dir", "calculate", "web_search"],
+  high: ["read_file", "write_file", "edit_file", "calculate", "web_search", "run_shell", "glob_files", "search_files", "list_dir"],
   "chat-plus": ["web_search"],
 };
 
@@ -32,11 +33,15 @@ export function usesWebResearch(mode?: AgentMode): boolean {
   return mode === "high" || mode === "chat-plus";
 }
 
-const COMMON = `Coding agent. Read before editing; use the available tools within workspace and permissions. Verify results. Use native tool_calls. If unavailable, emit one call per line: TOOL:{"name":"read_file","arguments":{"path":"a.txt"}}. Finish with plain text and no calls.`;
+const COMMON = `Answer in the user's language. Follow the latest request and keep relevant details from earlier turns. For conversation and writing, answer directly. For local work, use the named files first. Read before editing. Use native tool_calls with the exact tool names and arguments. Only if unavailable, emit one TOOL:{"name":"read_file","arguments":{"path":"a.txt"}} per line. End with a concise answer, without tool syntax, internal commentary or alternative drafts.`;
 
-const NORMAL = `Before changing code, find the relevant entry points and read nearby implementation, instructions and tests. Identify the expected behavior and preserve existing callers unless the user requested a change. Reuse local conventions and helpers. Make small edits that you can verify independently, and leave unrelated changes alone.
+const NORMAL = `Use list_dir once if a path is unclear. Never guess filenames or search the web for local files, commands or test results. If a required file is missing, ask for its location or contents. When you have the data, act immediately. Avoid repeated calls and stop once the task is done.
 
-Use the next tool result to decide what to do next. When a call fails, read its error, correct the inputs or try a suitable alternative. Check command exit status and diagnostics. A missing file, a nonunique edit and a failing test need different follow-up actions: locate the real path, read the surrounding lines, or reproduce the test with the relevant inputs. Choose an exact replacement from the current file, then reopen the changed area to check it. Verify the changed path with targeted tests, a build or a concrete reproduction. If a check is unavailable, state what remains unverified. In the final answer summarize what changed and which checks actually ran.`;
+For edits, change only the requested section. A request to change one theme, function or setting leaves all other variants intact. Use edit_file on the smallest unique fragment of an existing file, and write_file for new files. In an ongoing edit, a question pointing out an omission (e.g. "what about the border?") is a request to fix it. Apply the latest preference to the same file even when it clarifies an earlier ambiguous description. Never promise an edit instead of making it. Verify the affected area or run an available test. Report only checks actually performed. If shell is unavailable or denied, do not try alternate commands.
+
+For numerical questions, select rows by the requested dates and use calculate for every sum, total and percentage. Include returns once with their original sign. Reuse the exact results. In a rewrite, output the revised text directly and omit instructions about how to phrase it.
+
+When changing a file, keep unrelated sections byte-for-byte intact. Before saving, compare the proposed change with the original request. In follow-ups about a previous edit, keep the original scope unless the user expands it.`;
 
 const HIGH = `For a multi-step task, identify the requested deliverables, boundaries, dependencies and observable acceptance criteria. Order the work so each step reduces uncertainty about the next. If an assumption matters to the result, look for evidence in the repository or runtime before committing to it. Keep track of completed checks and remaining blockers. Revise the plan when an observation contradicts it.
 

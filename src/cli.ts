@@ -22,7 +22,7 @@ import { pathToFileURL } from "node:url";
 import { Agent, isToolEvent, type ToolEvent } from "./agent/loop.ts";
 import { clipboardImages, ImageQueue } from "./images.ts";
 import type { AgentEvent } from "./agent/loop.ts";
-import { AGENT_MODES, agentModeLabel, parseAgentMode } from "./agent/modes.ts";
+import { AGENT_MODES, MODE_MAX_STEPS, agentModeLabel, parseAgentMode } from "./agent/modes.ts";
 import { modeTools } from "./tools/registry.ts";
 import { createWebSearchTool, parseSearchProvider, resolveWebSearchSettings, SEARCH_PROVIDERS, webSearchStatus, type SearchProvider } from "./tools/web.ts";
 import { resolveProviderFromEnv } from "./llm/resolve.ts";
@@ -340,7 +340,9 @@ async function main(): Promise<void> {
         sessionAgent.setMode(mode);
         sessionAgent.tools = modeTools(mode, webTool);
       }
-      console.log(mode ? agentModeLabel(mode) : `${agentModeLabel(sessionAgent.opts.mode ?? settings.mode)} · ${AGENT_MODES.join(" | ")}`);
+      const current = sessionAgent.opts.mode ?? settings.mode;
+      console.log(`${agentModeLabel(current)} · шагов за запрос: ${maxSteps ?? MODE_MAX_STEPS[current]}`);
+      if (!mode) console.log(AGENT_MODES.join(" | "));
       return prompt();
     }
     if (/^\/confirm(?:\s|$)/.test(text)) {
@@ -390,6 +392,7 @@ async function main(): Promise<void> {
       return prompt();
     }
     const checkpoint = resume ? interrupted!.events.slice() : [];
+    if (resume) sessionAgent.prepareResume();
     if (resume) text = interrupted!.text;
     const attachments = resume ? [] : images.take();
     const imagesUnavailable = resume && interrupted!.imagesUnavailable;
@@ -397,16 +400,13 @@ async function main(): Promise<void> {
     busy = true;
     controller = new AbortController();
     const agent = sessionAgent;
+    const before = agent.history.slice();
     agent.opts.signal = controller.signal;
     printer.resetSend();
     try {
-      const before = agent.history.slice();
-      const answer = await agent.send(text, attachments, checkpoint, imagesUnavailable).catch(error => {
-        agent.history = before;
-        throw error;
-      });
+      const answer = await agent.send(text, attachments, checkpoint, imagesUnavailable);
       if (!answer.startsWith("[harness]")) interrupted = undefined;
-      else agent.history = before;
+      else if (!process.stdin.isTTY && !explicitClose) process.exitCode = 1;
       printer.flush();
       // Ответ, который уже прозвучал стримингом, повторно не печатаем.
       // Служебные сообщения агента (не стримились) — печатаем обязательно.
@@ -419,7 +419,9 @@ async function main(): Promise<void> {
         process.stdout.write("\n");
       }
     } catch (err) {
+      agent.history = before;
       printer.flush();
+      if (!process.stdin.isTTY && !explicitClose) process.exitCode = 1;
       const msg = err instanceof Error ? err.message : String(err);
       process.stdout.write(err instanceof Error && err.name === "AbortError"
         ? "\n[прервано]\n" : `\n[ошибка] ${sanitizeExternal(msg)}\n`);
@@ -450,12 +452,14 @@ async function main(): Promise<void> {
     }),
     onEvent: (event) => {
       if (isToolEvent(event)) interrupted?.events.push(event);
+      if (event.type === "reasoning" && !settings.reasoningExpanded) return;
       printer.printEvent(event.type === "tool_call" ? { ...event, arguments: redactSessionText(event.arguments, secrets) } : event);
     },
   });
 
   console.log(`light-harness v${VERSION} — ${sanitizeExternal(note)}`);
   console.log(`инструменты: ${sessionAgent.availableTools.map((t) => t.spec.name).join(", ")}`);
+  console.log(`режим: ${settings.mode} · шагов за запрос: ${maxSteps ?? MODE_MAX_STEPS[settings.mode]}`);
   console.log(`подтверждения: ${confirmations.mode} · /confirm`);
   console.log("команды: /mode /image /search /jobs /reset /resume /tools /exit  (Ctrl+C — прервать ответ)\n");
   prompt();

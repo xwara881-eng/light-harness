@@ -11,7 +11,7 @@ import { createAutoProvider } from "./auto.ts";
 import { normalizeProtocol } from "./protocol.ts";
 import { createMockProvider } from "./mock.ts";
 import { normalizeBaseUrl, modelsUrl } from "./urls.ts";
-import { loadStrataApiKey, STRATA_HINT } from "./strata.ts";
+import { loadStrataApiKey, STRATA_HINT, STRATA_URL } from "./strata.ts";
 import { createTokenCounter, heuristicCounter, type TokenCounter } from "../agent/tokens.ts";
 import type { Provider } from "../types.ts";
 
@@ -93,8 +93,12 @@ export async function listModels(
     if (opts?.signal?.aborted) return null;
     const resp = await fetch(url, { headers, signal: ac.signal });
     if (!resp.ok) {
-      if (!opts?.throwOnError) return null;
-      const body = await resp.text();
+      if (!opts?.throwOnError) {
+        await resp.body?.cancel();
+        return null;
+      }
+      const raw = await resp.text();
+      const body = apiKey ? raw.replaceAll(apiKey, "[скрыто]") : raw;
       throw new Error(`HTTP ${resp.status} ${resp.statusText}: ${body.slice(0, 200)}`);
     }
     const { data } = (await resp.json()) ?? {};
@@ -222,6 +226,14 @@ export async function probeServerContextTokens(
   return typeof nested === "number" && nested > 0 ? nested : undefined;
 }
 
+export function providerKey(kind: string, baseUrl: string, explicit?: string): string | undefined {
+  if (explicit !== undefined) return explicit;
+  if (kind !== "strata" || !isLocalBaseUrl(baseUrl)) return undefined;
+  const host = new URL(baseUrl).hostname;
+  if (host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") return undefined;
+  return loadStrataApiKey() ?? undefined;
+}
+
 export async function resolveProviderFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<ResolvedProvider> {
   const kind = (env["HARNESS_PROVIDER"] ?? "mock").toLowerCase();
   const maxOutputTokens = configuredOutputLimit(env);
@@ -252,16 +264,15 @@ export async function resolveProviderFromEnv(env: NodeJS.ProcessEnv = process.en
   }
   const baseUrl =
     env["HARNESS_BASE_URL"] ??
-    (kind === "ollama" ? "http://localhost:11434/v1" : "http://127.0.0.1:1234/v1");
+    (kind === "strata" ? STRATA_URL : kind === "ollama" ? "http://localhost:11434/v1" : "http://127.0.0.1:1234/v1");
+  const apiKey = providerKey(kind, baseUrl, env["HARNESS_API_KEY"]);
   let model = env["HARNESS_MODEL"] ?? "";
   // Идентификаторы моделей через GET /v1/models: если модель не задана явно —
   // берём первую из списка (только список; загрузку моделей не трогаем).
   if (!model) {
-    const ids = await listModels(baseUrl, env["HARNESS_API_KEY"]);
+    const ids = await listModels(baseUrl, apiKey);
     model = ids?.[0] ?? "local-model";
   }
-  // Ключ Strata: env перекрывает ключ из ~/.strata/data/state.json.
-  const apiKey = env["HARNESS_API_KEY"] ?? (kind === "strata" ? (loadStrataApiKey() ?? undefined) : undefined);
   const stream = env["HARNESS_STREAM"] !== "0";
   // Протокол и опции (пункты 4 и 5): chat-completions | responses | auto.
   // «auto» по умолчанию: старт с Chat Completions; при chat_completions_disabled

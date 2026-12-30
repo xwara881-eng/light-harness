@@ -23,7 +23,7 @@ for index in range(min(len(doc), 500)):
             break
 `;
 
-export async function pdfText(bytes: Uint8Array, focus: string, signal?: AbortSignal): Promise<string> {
+export async function readPdfPages(bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
   const raw = await new Promise<string>((resolve, reject) => {
     signal?.throwIfAborted();
     const child = spawn(process.platform === "win32" ? "python" : "python3", ["-I", "-c", reader], {
@@ -47,6 +47,11 @@ export async function pdfText(bytes: Uint8Array, focus: string, signal?: AbortSi
     });
     child.stdin.end(bytes);
   });
+  if (!raw) throw new Error("В PDF нет доступного текста. Для сканов требуется OCR.");
+  return raw;
+}
+
+export function pdfExcerpt(raw: string, focus: string): string {
   const terms = [...new Set(focus.toLowerCase().match(/[\p{L}\d]+(?:[.,]\d+)?%?/gu))].filter(t => t.length > 1).slice(0, 32);
   const excerpts: { score: number; text: string }[] = [];
   for (const entry of raw.split("\0")) {

@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+export const STRATA_URL = "http://127.0.0.1:8080/v1";
+
 /** Путь к state.json десктопа Strata (можно переопределить в тестах). */
 export function strataStatePath(): string {
   return path.join(homedir(), ".strata", "data", "state.json");
